@@ -9,7 +9,7 @@ import shutil
 import stat
 import tempfile
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from ai_memory.config import DEFAULT_TARGETS, StoreConfig, file_lock
@@ -179,10 +179,15 @@ def publish_all(
             "trim it or move detail to topics/"
         )
 
+    if cfg.data.get("auto_detect_targets", True) and cfg.data.get("target_policy_version") != 1:
+        # v0.4.0 did not record declining discovery. During upgrades, keep
+        # explicit destinations but never infer consent from installed apps.
+        lines.append("Automatic destinations paused for this older store. Run ai-memory setup to select assistants.")
+        cfg = replace(cfg, data={**cfg.data, "auto_detect_targets": False})
     targets = discover_targets(cfg)
     if not targets:
         render_block(core)  # Validate core.md even before any assistants are set up.
-        lines.append("no assistant targets configured or detected (add paths under targets in config.json)")
+        lines.append("no assistant targets configured or detected (run ai-memory setup to connect assistants)")
         return 0, lines
 
     changes: list[_Change] = []

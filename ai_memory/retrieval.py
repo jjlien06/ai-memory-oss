@@ -71,7 +71,7 @@ def ranked_ids(
     rows = db.execute(
         f"SELECT chunks.id, chunks.title, chunks.text, source, {context}, -bm25(fts, 1.0, 0.3) AS score "
         f"FROM fts JOIN chunks ON chunks.id = fts.rowid WHERE fts MATCH ? AND {where} "
-        "ORDER BY score DESC, ts DESC, chunks.id LIMIT ?",
+        "ORDER BY score DESC, ts DESC, CASE WHEN source='memory' THEN -chunks.id ELSE chunks.id END LIMIT ?",
         (_expression(terms), *params, max(64, k * 6)),
     ).fetchall()
     scores = {}

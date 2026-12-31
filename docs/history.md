@@ -1,6 +1,6 @@
 # Undo an edit or restore a saved version
 
-Each successful `remember` or approved review records the previous contents of each changed file. A review that changes several lines in one file creates one version. Previews, rejected edits and duplicate notes leave history unchanged.
+Each successful `remember` or approved review records the previous contents of each changed file. A review that changes several lines in one file creates one version. [Exact and automatic corrections](guide.md#correct-a-note) appear as `update` entries. Previews, rejected edits and duplicate notes leave history unchanged.
 
 ## Undo the last change
 

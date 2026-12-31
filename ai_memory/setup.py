@@ -37,7 +37,8 @@ def _save(cfg: StoreConfig, **preferences: object) -> None:
         cfg.data.update(preferences)
 
 
-def _choose(cfg: StoreConfig, targets: list[Target]) -> list[Target]:
+def _choose(cfg: StoreConfig, targets: list[Target]) -> list[Target] | None:
+    """Return None to keep previous choices, or an empty list to disconnect every file."""
     offer_detection = not cfg.data["auto_detect_targets"]
     while True:
         if targets:
@@ -47,11 +48,15 @@ def _choose(cfg: StoreConfig, targets: list[Target]) -> list[Target]:
             print("No assistant files detected. You can add a custom instruction file.")
         if offer_detection:
             print("Type detect to look for other installed assistants.")
-        answer = input("Choose by number (comma-separated), all, + for a custom path, or none [none] ").strip().lower()
-        if answer in ("", "none", "skip", "n", "no"):
+        if cfg.data["targets"]:
+            print("Enter keeps saved destinations. Type none to disconnect all without editing their files.")
+        answer = input("Choose by number (comma-separated), all, + for a custom path, or none [skip] ").strip().lower()
+        if answer in ("", "skip", "n", "no"):
+            return None
+        if answer == "none":
             return []
         if answer in ("a", "all"):
-            return targets
+            return targets or None
         if answer == "detect" and offer_detection:
             detected = discover_targets(replace(cfg, data={**cfg.data, "auto_detect_targets": True}))
             paths = {target.path for target in targets}
@@ -80,15 +85,36 @@ def _choose(cfg: StoreConfig, targets: list[Target]) -> list[Target]:
         print("Choose a number from the list or press Enter to skip.")
 
 
-def _connect(cfg: StoreConfig, *, yes: bool, publish: bool) -> None:
+def _connect(cfg: StoreConfig, *, yes: bool, publish: bool, detect: bool) -> None:
     print("\n2. Connect assistants")
     if yes and not publish:
         print("Skipped. No assistant files changed.")
         return
     print("Only core.md is published. Local rules outside its managed block stay in place.")
-    targets = discover_targets(cfg)
+    # Discovery is only a list of candidates. The saved config always uses explicit destinations.
+    candidates = replace(cfg, data={**cfg.data, "auto_detect_targets": detect})
+    try:
+        targets = discover_targets(candidates)
+    except ValueError as exc:
+        if publish or not cfg.data["targets"]:
+            raise
+        # A removed assistant may leave a configured path whose directory no longer exists.
+        print(exc)
+        answer = input("Type none to disconnect all destinations or press Enter to keep saved paths. ")
+        if answer.strip().lower() == "none":
+            _save(cfg, targets=[])
+            print("Disconnected all destinations. Previously published instructions remain in their files.")
+        return
     if not publish:
-        targets = _choose(cfg, targets)
+        selection = _choose(candidates, targets)
+        if selection is None:
+            print("Skipped. No assistant files changed.")
+            return
+        if not selection:
+            _save(cfg, targets=[])
+            print("No assistants connected. Previously published instructions remain in their files.")
+            return
+        targets = selection
     if not targets:
         print("No assistant files selected. Add paths under targets in config.json or rerun setup.")
         return
@@ -109,11 +135,10 @@ def _connect(cfg: StoreConfig, *, yes: bool, publish: bool) -> None:
             return
     if cfg.core_path.read_bytes() != core or destinations != [t.path.resolve() for t in targets]:
         raise ValueError("The source or destination changed after the preview. Rerun setup to review it.")
-    if not publish:
-        saved = list(cfg.data["targets"])
-        paths = {cfg.expand_path(spec["path"]) for spec in saved}
-        saved.extend(spec for spec in chosen if cfg.expand_path(spec["path"]) not in paths)
-        _save(cfg, auto_detect_targets=False, targets=saved)
+    saved = list(cfg.data["targets"])
+    paths = {cfg.expand_path(spec["path"]) for spec in saved}
+    saved.extend(spec for spec in chosen if cfg.expand_path(spec["path"]) not in paths)
+    _save(cfg, targets=saved)
     if changed:
         _, lines = publish_all(preview)
         print("\n".join(lines))
@@ -135,7 +160,14 @@ def run_setup(
     try:
         if not existing and user is None and not yes:
             user = input("What name should assistants use? (optional) ").strip()
-        cfg = init_store(root, home=home, user_name=user or "the user", store_only=not existing, command=command)
+        cfg = init_store(
+            root, home=home, user_name=user or "the user", store_only=not existing,
+            auto_detect_targets=False, command=command,
+        )
+        # Default to no new destinations even if input is interrupted or indexing fails.
+        # An unattended rerun must honor a previous decision to disconnect all assistants.
+        detect = not existing or cfg.data["auto_detect_targets"] or (not yes and not cfg.data["targets"])
+        _save(cfg, auto_detect_targets=False)
         command = display_command or command
         if existing:
             print(f"Using existing settings for {cfg.user_name}.")
@@ -160,7 +192,7 @@ def run_setup(
             print("\n".join(lines))
             print(f"Check setup with {command} doctor")
             return rc
-        _connect(cfg, yes=yes, publish=publish)
+        _connect(cfg, yes=yes, publish=publish, detect=detect)
     except EOFError as exc:
         raise ValueError(f"Setup needs input. Use {command} setup --yes for an unattended local setup.") from exc
 

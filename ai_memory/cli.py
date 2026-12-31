@@ -71,6 +71,14 @@ Run ai-memory COMMAND --help for options.""",
     setup.add_argument("--yes", action="store_true", help="skip prompts and index only the store")
     setup.add_argument("--publish", action="store_true", help="publish to configured targets during unattended setup")
 
+    auto = sub.add_parser("auto-recall", help="preview opt-in prompt context for a connected assistant")
+    auto.add_argument("assistant", choices=["codex", "claude"])
+    actions = auto.add_mutually_exclusive_group()
+    actions.add_argument("--disable", action="store_true", help="remove this store's prompt hook")
+    actions.add_argument("--test", metavar="PROMPT", help="show the context in this workspace without changing settings")
+    actions.add_argument("--hook", action="store_true", help=argparse.SUPPRESS)
+    auto.add_argument("--apply", action="store_true", help="save the change to this assistant's user settings")
+
     p_init = sub.add_parser("init", help="initialize a new memory store")
     p_init.add_argument("--user", default="the user", help="name used in core.md and distillation prompts")
     p_init.add_argument("--host", default="", help="host slug for inbox/shipping filenames")
@@ -79,6 +87,7 @@ Run ai-memory COMMAND --help for options.""",
 
     p_note = sub.add_parser("remember", help="save a searchable note without scanning assistant history")
     p_note.add_argument("text", help="one line in your own words")
+    p_note.add_argument("--replaces", metavar="OLD_TEXT", help="replace one exact saved bullet and keep an undo version")
     p_note.add_argument("--core", action="store_true", help="add a shared instruction to core.md instead of topics/notes.md")
 
     history = sub.add_parser("history", help="inspect saved versions of memory files")
@@ -195,6 +204,8 @@ def _command(store_dir: str | None, *, absolute: bool = False) -> str:
             command = [sys.executable, str(checkout)]
         else:
             command = [sys.executable if absolute else "python3", "-m", "ai_memory"]
+    elif absolute and launcher.name == "ai-memory" and launcher.is_file():
+        command = [str(launcher.resolve())]
     else:
         command = ["ai-memory"]
     if store_dir:
@@ -242,6 +253,14 @@ def main(argv: list[str] | None = None, *, home: Path | None = None) -> int:
 
 def _run(args: argparse.Namespace, home: Path | None) -> int:
     from ai_memory.config import init_store, load_config, resolve_root
+
+    if args.command == "auto-recall":
+        from ai_memory.auto_recall import run
+
+        if args.test is not None and args.apply:
+            raise ValueError("Use --test without --apply to preview context.")
+        return run(args, resolve_root(args.store_dir, home=home), (home or Path.home()).resolve(),
+                   _command(None, absolute=True))
 
     cmd = _command(args.store_dir)
     if args.command in ("project", "projects") or args.project is not None:
@@ -319,7 +338,7 @@ def _run(args: argparse.Namespace, home: Path | None) -> int:
     if args.command == "remember":
         from ai_memory.notes import remember
 
-        print(remember(cfg, args.text, core=args.core))
+        print(remember(cfg, args.text, core=args.core, replaces=args.replaces, command=cmd))
         if args.core:
             print(f"Preview publishing with `{cmd} publish --dry-run`.")
         return 0

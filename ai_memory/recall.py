@@ -18,7 +18,7 @@ from itertools import islice
 from typing import Any
 
 from ai_memory.config import StoreConfig, redact
-from ai_memory.indexer import open_ro
+from ai_memory.indexer import open_ro, refresh_local_notes
 from ai_memory.llm import complete, embed_texts, llm_available
 
 STOP_WORDS = set(
@@ -202,7 +202,8 @@ def search_db(
         clause = where + (" AND source = 'memory'" if memory_only else "")
         sql = (
             f"SELECT fts.rowid FROM fts JOIN chunks ON chunks.id = fts.rowid "
-            f"WHERE fts MATCH ? AND {clause} ORDER BY bm25(fts, 1.0, 0.3), ts DESC, chunks.id LIMIT ?"
+            f"WHERE fts MATCH ? AND {clause} ORDER BY bm25(fts, 1.0, 0.3), ts DESC, "
+            "CASE WHEN source='memory' THEN -chunks.id ELSE chunks.id END LIMIT ?"
         )
         # Prefer passages covering every term. If these fill the page, avoid
         # ranking the potentially very large union of individual matches.
@@ -433,6 +434,12 @@ def run_recall(
         if mode != "ranked":
             mode = "fast"
 
+    if show is not None or not sources or "memory" in sources:
+        warning = refresh_local_notes(cfg)
+        if warning:
+            if show is not None or ask or not cfg.db_path.is_file():
+                return 1, warning
+            prefix_lines.append("Warning: " + warning)
     if not cfg.db_path.exists():
         return 1, "no index yet — run `ai-memory index`"
 

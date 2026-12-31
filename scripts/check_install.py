@@ -86,6 +86,21 @@ def check(command: list[str], home: Path) -> None:
     version = re.search(r"--confirm ([0-9a-f]+)", removal)[1]
     run("--project", "ledger", "forget", "shipment", "--confirm", version)
     assert "no matches" in run("--project", "ledger", "recall", "shipment")
+    # Exercise the exact handler installed by this build, from outside the
+    # checkout and with no AI_MEMORY_HOME override in the assistant process.
+    run("setup", "--yes", "--publish")
+    run("remember", "Use 14 days for invoice retention.")
+    assert "Updated" in run("remember", "Use 30 days for invoice retention.")
+    event = {"hook_event_name": "UserPromptSubmit", "cwd": str(home), "prompt": "What is invoice retention?"}
+    for assistant, settings in (("codex", ".codex/hooks.json"), ("claude", ".claude/settings.json")):
+        run("auto-recall", assistant, "--apply")
+        hooks = json.loads((home / settings).read_text())["hooks"]["UserPromptSubmit"]
+        cmd = shlex.split(hooks[0]["hooks"][0]["command"])
+        hook = subprocess.run(cmd, input=json.dumps(event), cwd=home, env=assistant_env, timeout=10,
+                              text=True, capture_output=True, check=True)
+        context = json.loads(hook.stdout)["hookSpecificOutput"]["additionalContext"]
+        assert "30 days" in context and "14 days" not in context
+        run("auto-recall", assistant, "--disable", "--apply")
     run("schedule", "launchd", "--out-dir", str(home))
     job = plistlib.loads((home / "com.ai-memory.sync.plist").read_bytes())
     subprocess.run([*job["ProgramArguments"][:-2], "status"], cwd=home, env=env, check=True,

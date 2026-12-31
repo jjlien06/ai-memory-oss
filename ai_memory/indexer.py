@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import glob
 import hashlib
 import json
@@ -14,7 +15,7 @@ import stat
 import struct
 import subprocess
 import time
-from contextlib import closing
+from contextlib import closing, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable, Iterator
@@ -106,7 +107,7 @@ def forgotten_path(cfg: StoreConfig) -> Path:
     return path
 
 
-def open_db(cfg: StoreConfig) -> _IndexConnection:
+def open_db(cfg: StoreConfig, *, timeout: float = 5.0) -> _IndexConnection:
     # Load once per index writer, including after a rebuild of the SQLite DB.
     # An empty set avoids both hashing and extra SQL on ordinary installs.
     path = forgotten_path(cfg)
@@ -114,8 +115,17 @@ def open_db(cfg: StoreConfig) -> _IndexConnection:
     if any(not re.fullmatch(r"[0-9a-f]{64}", digest) for digest in forgotten):
         raise ValueError("Invalid .state/forgotten.sha256. Repair the forget list before reindexing.")
     cfg.index_dir.mkdir(parents=True, exist_ok=True)
-    db = sqlite3.connect(str(cfg.db_path), factory=_IndexConnection)
-    db.forgotten = forgotten
+    db = sqlite3.connect(str(cfg.db_path), factory=_IndexConnection, timeout=timeout)
+    try:
+        db.forgotten = forgotten
+        _initialize_db(db)
+    except BaseException:
+        db.close()
+        raise
+    return db
+
+
+def _initialize_db(db: sqlite3.Connection) -> None:
     db.execute("PRAGMA journal_mode=WAL")
     db.executescript(
         """
@@ -156,11 +166,16 @@ def open_db(cfg: StoreConfig) -> _IndexConnection:
         highest = db.execute("SELECT coalesce(max(id), 0) FROM chunks").fetchone()[0]
         if highest > int(cur_get(db, "chunk_id") or -1):
             cur_set(db, "chunk_id", highest)
-    return db
 
 
-def open_ro(path: Path) -> sqlite3.Connection:
-    return sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=30)
+def open_ro(path: Path, *, timeout: float = 30.0) -> sqlite3.Connection:
+    uri = f"{path.as_uri()}?mode=ro"
+    # SQLite normally creates WAL sidecars even when a connection is read-only.
+    # A standalone snapshot in a read-only directory cannot create those files.
+    if path.name == "recall.db" and not os.access(path.parent, os.W_OK):
+        if not any(path.with_name(path.name + s).exists() for s in ("-wal", "-journal")):
+            uri += "&immutable=1"
+    return sqlite3.connect(uri, uri=True, timeout=timeout)
 
 
 def cur_get(db: sqlite3.Connection, key: str, default: object = None):
@@ -517,25 +532,136 @@ def drop_memory_file(db: sqlite3.Connection, cfg: StoreConfig, path: Path) -> No
     _replace_markdown(db, cfg.tilde(path), "", {})
 
 
+def _signature(cfg: StoreConfig, info: os.stat_result) -> str:
+    # Read old SHA-only cursors once to recover short or previously truncated sections.
+    scope = "store" if cfg.data.get("store_only") else "all"
+    return f"{scope}:2:{info.st_dev}:{info.st_ino}:{info.st_size}:{info.st_mtime_ns}:{info.st_ctime_ns}"
+
+
+def _save_markdown(db: sqlite3.Connection, cfg: StoreConfig, path: Path, info: os.stat_result, text: str) -> int:
+    key = "md:" + str(path)
+    pieces = _markdown_pieces(key, text)
+    added = _replace_markdown(db, cfg.tilde(path), format_iso(info.st_mtime), pieces)
+    cur_set(db, key, _signature(cfg, info))
+    return added
+
+
 def index_markdown_file(
     db: sqlite3.Connection, cfg: StoreConfig, path: Path, *, previous: str | None = None
 ) -> int:
     """Refresh one note in the caller's transaction. Pass a prior signature for incremental scans."""
     info = path.stat()
-    if not stat.S_ISREG(info.st_mode):
+    if not stat.S_ISREG(info.st_mode) or previous == _signature(cfg, info):
         return 0
-    key = "md:" + str(path)
-    # A versioned stat signature replaces the original SHA-only cursor. Read old
-    # entries once to recover short notes and previously truncated sections.
-    scope = "store" if cfg.data.get("store_only") else "all"
-    signature = f"{scope}:2:{info.st_dev}:{info.st_ino}:{info.st_size}:{info.st_mtime_ns}:{info.st_ctime_ns}"
-    if previous == signature:
-        return 0
-    text = path.read_text(encoding="utf-8", errors="replace")
-    pieces = _markdown_pieces(key, text)
-    added = _replace_markdown(db, cfg.tilde(path), format_iso(info.st_mtime), pieces)
-    cur_set(db, key, signature)
-    return added
+    return _save_markdown(db, cfg, path, info, path.read_text(encoding="utf-8", errors="replace"))
+
+
+def _note_cursors(db: sqlite3.Connection, cfg: StoreConfig) -> dict[str, str]:
+    # Seek on the cursor primary key. Avoid loading transcript offsets, configured
+    # external notes, or paths interpreted as patterns when a directory contains '['.
+    core = "md:" + str(cfg.core_path)
+    prefix = "md:" + str(cfg.topics_dir) + os.sep
+    upper = prefix[:-1] + chr(ord(os.sep) + 1)
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='cursor'").fetchone():
+        return {}  # Older indexes may contain only conversations.
+    cursors = {}
+    for key, signature in db.execute(
+        "SELECT key, val FROM cursor WHERE key=? UNION ALL SELECT key, val FROM cursor WHERE key>=? AND key<?",
+        (core, prefix, upper),
+    ):
+        name = key[len(prefix):]
+        if key == core or (name.endswith(".md") and not name.startswith(".") and os.sep not in name):
+            cursors[key] = signature
+    return cursors
+
+
+def _store_notes(cfg: StoreConfig) -> Iterator[tuple[Path, os.stat_result, int | None]]:
+    """Yield direct local notes only. Keep the checked topics directory open during reads."""
+    try:
+        core = cfg.core_path.lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        if stat.S_ISREG(core.st_mode):
+            yield cfg.core_path, core, None
+
+    try:
+        directory = os.open(cfg.topics_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+            return  # Missing or replaced by a link. Invalidate the former contents.
+        raise
+    try:
+        with os.scandir(directory) as entries:
+            notes = (e for e in entries if e.name.endswith(".md") and not e.name.startswith("."))
+            for entry in sorted(notes, key=lambda e: e.name):
+                try:
+                    info = entry.stat(follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISREG(info.st_mode):
+                    yield cfg.topics_dir / entry.name, info, directory
+    finally:
+        os.close(directory)
+
+
+def _note_changes(
+    cfg: StoreConfig, db: sqlite3.Connection | None,
+) -> Iterator[tuple[Path, os.stat_result | None, int | None]]:
+    cursors = _note_cursors(db, cfg) if db is not None else {}
+    with closing(_store_notes(cfg)) as files:
+        for path, info, directory in files:
+            if cursors.pop("md:" + str(path), None) != _signature(cfg, info):
+                yield path, info, directory
+    for key in cursors:
+        yield Path(key[3:]), None, None
+
+
+def _sync_notes(cfg: StoreConfig, db: sqlite3.Connection) -> None:
+    with closing(_note_changes(cfg, db)) as changes:
+        for path, info, directory in changes:
+            if info is None:
+                drop_memory_file(db, cfg, path)
+                db.execute("DELETE FROM cursor WHERE key=?", ("md:" + str(path),))
+                continue
+            # Open relative to the directory descriptor so a replacement link
+            # cannot redirect a read between enumeration and open.
+            name = path.name if directory is not None else path
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+            with os.fdopen(fd, encoding="utf-8", errors="replace") as stream:
+                signature = _signature(cfg, info)
+                if _signature(cfg, os.fstat(fd)) != signature:
+                    raise BlockingIOError("Note changed during refresh")
+                text = stream.read()
+                if _signature(cfg, os.fstat(fd)) != signature:
+                    raise BlockingIOError("Note changed during refresh")
+            _save_markdown(db, cfg, path, info, text)
+
+
+def refresh_local_notes(cfg: StoreConfig) -> str | None:
+    """Return a warning if cached notes may be stale. Never start an assistant or model scan."""
+    writer = cfg.state_dir / "writer.lock"
+    index = cfg.index_dir / "index.lock"
+    for path in (cfg.root, cfg.index_dir, cfg.state_dir, cfg.db_path, writer, index,
+                 *(cfg.index_dir / ("recall.db" + suffix) for suffix in ("-shm", "-wal", "-journal"))):
+        if path.is_symlink():
+            raise ValueError(f"Local note refresh requires an unlinked {path.name}.")
+    try:
+        # In the common case only read metadata. Avoid lock files, migrations and
+        # opening a writable connection when the store is already up to date.
+        reader = closing(open_ro(cfg.db_path, timeout=0.05)) if cfg.db_path.exists() else nullcontext()
+        with reader as db, closing(_note_changes(cfg, db)) as changes:
+            if next(changes, None) is None:
+                return None
+        # Repeat the check under both locks in the same order as forget and undo.
+        with file_lock(writer, blocking=False), file_lock(index, blocking=False):
+            with closing(open_db(cfg, timeout=0.05)) as db, db:
+                _sync_notes(cfg, db)
+    except BlockingIOError:
+        return "Local notes are busy. Cached results may be stale. Retry shortly."
+    except (OSError, sqlite3.Error) as exc:
+        return f"Could not refresh local notes ({exc}). Cached results may be stale. Retry with ai-memory index."
+    return None
 
 
 def refresh_saved_files(cfg: StoreConfig, paths: Iterable[Path]) -> None:

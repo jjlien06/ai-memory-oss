@@ -375,6 +375,7 @@ def init_store(
     host_name: str = "",
     git_init: bool = False,
     store_only: bool = False,
+    auto_detect_targets: bool = True,
     command: str = "ai-memory",
     home: Path | None = None,
 ) -> StoreConfig:
@@ -390,6 +391,9 @@ def init_store(
         cfg.data["user_name"] = user_name.strip() or "the user"
         cfg.data["host_name"] = sanitize_host(host_name) if host_name.strip() else detect_host_name()
         cfg.data["store_only"] = store_only
+        cfg.data["auto_detect_targets"] = auto_detect_targets
+        # Older setup versions stored the same settings for "none" and discovery.
+        cfg.data["target_policy_version"] = 1
         atomic_write(cfg.config_path, json.dumps(cfg.data, indent=2) + "\n")
 
     core_path = root / "core.md"

@@ -21,7 +21,9 @@ ai-memory setup
 ai-memory doctor
 ```
 
-Guided setup starts a new store in `~/AI-Memory`. You can opt into chat search, select detected assistants and preview changes before publishing. Press Enter at every prompt to keep your first run limited to local notes.
+Guided setup starts a new store in `~/AI-Memory`. You can opt into chat search, select detected assistants and preview changes before publishing. Press Enter at every prompt to keep your first run limited to local notes. Choosing `none` disconnects all destinations, including on later syncs.
+
+**Upgrading from 0.4.0 or earlier?** Rerun the installer. Explicit assistant selections stay active. Automatic publication to unconfirmed destinations pauses until you select them in `ai-memory setup`.
 
 **Prefer a ZIP?** Unpack the [source ZIP](https://github.com/jjlien06/ai-memory-oss/archive/refs/heads/main.zip) and run `sh install.sh` in that folder to install offline. To run without installation, use `python3 ai-memory` in place of `ai-memory`. The [portable build](CONTRIBUTING.md#build-the-portable-app) uses `python3 ai-memory.pyz`. Keep the executable in place so assistants can run the commands saved during setup.
 
@@ -36,6 +38,18 @@ The note is now in `~/AI-Memory/topics/notes.md`. Recall shows the matching pass
 
 For a fresh unattended setup without chat import or publication, run `ai-memory setup --yes`.
 
+### Recall relevant notes automatically
+
+After connecting Codex or Claude Code in setup, preview the notes a prompt would receive. Enable the assistant you want with `--apply`.
+
+```sh
+ai-memory auto-recall codex --test "How do we store invoice timestamps?"
+ai-memory auto-recall codex
+ai-memory auto-recall codex --apply
+```
+
+Replace `codex` with `claude` for Claude Code. Restart your assistant and review its hook prompt if requested. This opt-in feature sends up to three matching saved notes to the assistant’s model. It excludes chat history. [See how scope, privacy and removal work](docs/guide.md#automatic-recall).
+
 ### Separate your projects
 
 ```sh
@@ -48,6 +62,12 @@ ai-memory projects
 Each project has its own instructions, notes, history and search index. [Connect a workspace](docs/projects.md) to publish only to its selected files.
 
 ### Fix or remove a memory
+
+Use `--replaces` for an exact correction. AI Memory also recognizes simple changes to a single saved duration, such as changing invoice retention from 14 days to 30 days. It shows what changed and how to undo it. Shared instructions always require explicit replacement.
+
+```sh
+ai-memory remember "Ship on Fridays." --replaces "Ship on Mondays."
+```
 
 | Goal | Command |
 | --- | --- |
@@ -83,7 +103,7 @@ ai-memory recall "deployment" --source claude,codex -k 3
 ai-memory doctor
 ```
 
-Run `ai-memory setup` and opt into chat search first. The lower-level `init` command enables chat scans by default unless you pass `--store-only`. Run `index` after a conversation or manual edit. `remember` and approved edits update keyword search immediately. [Choose what gets read or published](docs/guide.md#choose-what-gets-read-or-published).
+Run `ai-memory setup` and opt into chat search first. The lower-level `init` command enables chat scans by default unless you pass `--store-only`. Run `index` after a conversation. Local search automatically picks up edits, additions and deletions in `core.md` and `topics/*.md`. [Choose what gets read or published](docs/guide.md#choose-what-gets-read-or-published).
 
 | Assistant | Published instructions | Searchable local data |
 | --- | --- | --- |
