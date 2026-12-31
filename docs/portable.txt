@@ -6,12 +6,16 @@ Requires Python 3.10 or later with SQLite FTS5 on macOS or Linux.
 Unpack the ZIP into a folder you intend to keep. Open a terminal in that
 folder. No packages, model or sign-in are required.
 
-    python3 ai-memory.pyz init --user "Alex"
+    python3 ai-memory.pyz setup
+    python3 ai-memory.pyz doctor
+
+Setup asks before indexing chat history or publishing instructions.
+Your store lives in ~/AI-Memory.
+
+To save and search a note from the terminal, run
+
     python3 ai-memory.pyz remember "Store invoice timestamps in UTC."
     python3 ai-memory.pyz recall "invoices"
-
-Replace Alex with your name. Your store lives in ~/AI-Memory. Use
-init --store-only if you want future scans to skip assistant history.
 
 To share instructions, edit ~/AI-Memory/core.md and preview the changes.
 
@@ -22,8 +26,8 @@ If the destinations look right, publish the rules.
     python3 ai-memory.pyz publish
     python3 ai-memory.pyz publish --check
 
-To search past sessions and local notes, run the index command. It saves
-text on disk, so keep the store private.
+To refresh local search, run the index command. It includes sessions if
+you enabled chat scans. It saves text on disk, so keep the store private.
 
     python3 ai-memory.pyz index
     python3 ai-memory.pyz doctor

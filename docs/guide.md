@@ -2,6 +2,14 @@
 
 [Quickstart](https://github.com/jjlien06/ai-memory-oss#readme) · [Performance](https://github.com/jjlien06/ai-memory-oss/blob/main/docs/performance.md)
 
+## First run
+
+Run `ai-memory setup` to create a library and choose what to index. On a new store, pressing Enter at each prompt keeps chat history out of search and leaves assistant files unchanged. To connect assistants, select their numbers, type `all` or use `+` to add a file. Check the destinations and confirm publication. Setup remembers the selection. Run setup again and choose `detect` to find additional assistants. To remove a destination, edit `targets` in the store's `config.json`.
+
+For automation, `ai-memory setup --yes` indexes just the store on this run and skips publication. Add `--store-only` to disable future automatic chat scans in an existing store. Use `--yes --publish` only when you want to update all configured and auto-detected destinations without a prompt.
+
+The [installer](https://github.com/jjlien06/ai-memory-oss/blob/main/install.sh) also works offline from the extracted source folder with `sh install.sh`. Set `AI_MEMORY_BIN_DIR` to change the destination. Run the installer again to update its executable. For [pipx](https://pipx.pypa.io/), use `pipx install https://github.com/jjlien06/ai-memory-oss/archive/refs/heads/main.zip` instead.
+
 ## Choose what gets read or published
 
 The default store is `~/AI-Memory`. Use `--dir` before or after the command to override `AI_MEMORY_HOME`. A separate store changes where data lives. It still uses your home directory for assistant discovery.
@@ -43,7 +51,10 @@ The starter instructions use the executable and custom store paths available dur
 ai-memory index --stats
 ai-memory recall "release checklist" --source memory --since 2026-01-01
 ai-memory recall "migration" --memory-first -k 4
+ai-memory recall --ranked "Where did we store the deployment manifests?"
 ```
+
+Use `--ranked` for natural-language questions. It ranks keyword matches and considers neighboring messages within a session, which can surface replies that omit a word from the question. It always runs locally, even if you configured a remote host. It skips model calls and cannot be combined with `--ask`.
 
 Copy the entire `recall --show` command printed with a result. Quotes around the reference matter because shells may treat `#` as a comment. The fingerprint checks that the indexed passage still matches. It cannot establish whether the original statement is true. Re-index after changing files in your editor.
 
@@ -136,4 +147,4 @@ Add `--with-distill` for nightly and weekly jobs. Use `ai-memory status` to see 
 | Missing FTS5 | Use a Python 3.10+ distribution with SQLite FTS5 support and rerun `doctor`. |
 | Unexpected model calls | Check `index_mode`, `.index/mode` and model environment overrides. Explicit `--ask` and distillation commands use the configured chat service. |
 
-To remove AI Memory, unregister any scheduled jobs, then remove the marked block in each assistant file. Compare the original in `.backups/` before restoring anything so that later local edits survive. Uninstall with `pipx uninstall ai-memory-local` or remove the portable file. Your Markdown, backups, index and any remote copies remain separate from the executable.
+To remove AI Memory, unregister any scheduled jobs, then remove the marked block in each assistant file. Compare the original in `.backups/` before restoring anything so that later local edits survive. Remove the installer’s executable (normally `~/.local/bin/ai-memory`), uninstall with `pipx uninstall ai-memory-local` or remove the portable file, depending on how you installed it. Your Markdown, backups, index and any remote copies remain separate from the executable.

@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from ai_memory.config import StoreConfig, atomic_write, file_lock
+from ai_memory.config import StoreConfig, file_lock
+from ai_memory.history import write_version
 from ai_memory.indexer import refresh_saved_files
 from ai_memory.review import check_plain_line
 
@@ -34,7 +35,7 @@ def remember(cfg: StoreConfig, text: str, *, core: bool = False) -> str:
             updated += line + newline
             if core and len(updated) > cfg.max_core_chars:
                 raise ValueError("This exceeds the core.md budget. Save it without --core or trim core.md.")
-            atomic_write(path, updated)
+            write_version(cfg, path, updated, action="remember", expected=current)
 
     refresh_saved_files(cfg, [path])
     action = "Already saved" if exists else "Saved"

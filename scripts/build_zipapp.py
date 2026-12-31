@@ -22,7 +22,7 @@ def build(output: Path) -> None:
     package = ROOT / "ai_memory"
     payload = io.BytesIO()
     payload.write(b"#!/usr/bin/env python3\n")
-    # Only package source modules and the license. Never collect a developer's store.
+    # Only package runtime modules and the license.
     with zipfile.ZipFile(payload, "w") as archive:
         for name, path in [
             ("__main__.py", package / "__main__.py"),
@@ -42,7 +42,8 @@ def build(output: Path) -> None:
         add_file(archive, "ai-memory-portable/ai-memory.pyz", payload.getvalue(), executable=True)
         add_file(archive, "ai-memory-portable/ai-memory.pyz.sha256", f"{digest}  ai-memory.pyz\n".encode())
         add_file(archive, "ai-memory-portable/START-HERE.txt", (ROOT / "docs/portable.txt").read_bytes())
-        add_file(archive, "ai-memory-portable/guide.md", (ROOT / "docs/guide.md").read_bytes())
+        for guide in ("guide.md", "history.md", "forget.md", "projects.md"):
+            add_file(archive, "ai-memory-portable/" + guide, (ROOT / "docs" / guide).read_bytes())
         add_file(archive, "ai-memory-portable/LICENSE", (ROOT / "LICENSE").read_bytes())
     print(f"{bundle} ({bundle.stat().st_size:,} bytes)")
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import glob
+import hashlib
 import json
 import math
 import os
@@ -90,9 +91,31 @@ def format_iso(ts: object) -> str:
         return ""
 
 
-def open_db(cfg: StoreConfig) -> sqlite3.Connection:
+class _IndexConnection(sqlite3.Connection):
+    forgotten: set[str]
+
+
+def passage_hash(text: str) -> str:
+    return hashlib.sha256(text.casefold().encode("utf-8")).hexdigest()
+
+
+def forgotten_path(cfg: StoreConfig) -> Path:
+    path = cfg.state_dir / "forgotten.sha256"
+    if path.is_symlink() or cfg.state_dir.is_symlink() or (path.exists() and not path.is_file()):
+        raise ValueError("The local forget list must be a regular file in .state.")
+    return path
+
+
+def open_db(cfg: StoreConfig) -> _IndexConnection:
+    # Load once per index writer, including after a rebuild of the SQLite DB.
+    # An empty set avoids both hashing and extra SQL on ordinary installs.
+    path = forgotten_path(cfg)
+    forgotten = set(path.read_text(encoding="ascii").splitlines()) if path.exists() else set()
+    if any(not re.fullmatch(r"[0-9a-f]{64}", digest) for digest in forgotten):
+        raise ValueError("Invalid .state/forgotten.sha256. Repair the forget list before reindexing.")
     cfg.index_dir.mkdir(parents=True, exist_ok=True)
-    db = sqlite3.connect(str(cfg.db_path))
+    db = sqlite3.connect(str(cfg.db_path), factory=_IndexConnection)
+    db.forgotten = forgotten
     db.execute("PRAGMA journal_mode=WAL")
     db.executescript(
         """
@@ -166,6 +189,8 @@ def store_chunk(
     """Insert a chunk with monotonic ID; reject conflicting imported refs."""
     if author not in ("human", "assistant", "unknown", "automated"):
         raise ValueError(f"invalid message author: {author!r}")
+    if isinstance(db, _IndexConnection) and db.forgotten and passage_hash(text) in db.forgotten:
+        return 0
     old = db.execute("SELECT id, author, text FROM chunks WHERE ref=?", (ref,)).fetchone()
     if old:
         cid, prior, previous = old
@@ -464,6 +489,13 @@ def _markdown_pieces(key: str, text: str) -> dict[str, str]:
     return pieces
 
 
+def delete_chunk(db: sqlite3.Connection, cid: int, text: str, title: str) -> None:
+    db.execute("INSERT INTO fts(fts, rowid, text, title) VALUES('delete', ?, ?, ?)", (cid, text, title))
+    db.execute("DELETE FROM emb WHERE id=?", (cid,))
+    db.execute("INSERT OR IGNORE INTO qmd_dirty VALUES(?)", (cid,))
+    db.execute("DELETE FROM chunks WHERE id=?", (cid,))
+
+
 def _replace_markdown(db: sqlite3.Connection, origin: str, ts: str, pieces: dict[str, str]) -> int:
     # Keep IDs, timestamps, and embeddings for unchanged pieces, including on a parser upgrade.
     rows = db.execute(
@@ -474,10 +506,7 @@ def _replace_markdown(db: sqlite3.Connection, origin: str, ts: str, pieces: dict
         if pieces.get(ref) == text:
             del pieces[ref]
             continue
-        db.execute("INSERT INTO fts(fts, rowid, text, title) VALUES('delete', ?, ?, ?)", (cid, text, title))
-        db.execute("DELETE FROM emb WHERE id=?", (cid,))
-        db.execute("INSERT OR IGNORE INTO qmd_dirty VALUES(?)", (cid,))
-        db.execute("DELETE FROM chunks WHERE id=?", (cid,))
+        delete_chunk(db, cid, text, title)
     return sum(
         store_chunk(db, ref, "memory", origin, ts, "Memory · " + origin, piece)
         for ref, piece in pieces.items()

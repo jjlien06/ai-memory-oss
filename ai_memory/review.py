@@ -10,6 +10,7 @@ from difflib import SequenceMatcher
 from pathlib import Path
 
 from ai_memory.config import SECRET_RE, SENSITIVE_RE, StoreConfig, atomic_write, file_lock
+from ai_memory.history import write_version
 from ai_memory.indexer import open_ro, refresh_saved_files
 from ai_memory.publish import BEGIN_PREFIX, END_MARKER
 from ai_memory.recall import citation
@@ -285,7 +286,7 @@ def apply_direct_edit(
         latest = target_path.read_bytes().decode("utf-8") if target_path.exists() else ""
         if current != latest:
             return 1, f"{target} changed during review. Check the latest version and retry."
-        atomic_write(target_path, updated)
+        write_version(cfg, target_path, updated, action="review", expected=current)
     refresh_saved_files(cfg, [target_path])
     return 0, f"applied {op} to {target}"
 
@@ -326,6 +327,7 @@ def apply_proposal_items(
         return 1, lines + [f"  BLOCKED unknown proposal numbers: {sorted(missing)}"]
     selected = [it for it in items if approve_all or (approve_nums and it.number in approve_nums)]
     updates: dict[Path, str] = {}
+    originals: dict[Path, str] = {}
     errors: list[str] = []
 
     with file_lock(cfg.state_dir / "writer.lock"):
@@ -343,6 +345,7 @@ def apply_proposal_items(
             current = updates.get(target_path)
             if current is None:
                 current = target_path.read_bytes().decode("utf-8") if target_path.exists() else ""
+                originals[target_path] = current
             try:
                 updates[target_path] = validate_and_apply_edit(
                     current,
@@ -358,7 +361,7 @@ def apply_proposal_items(
         if errors:
             return 1, lines + [f"  BLOCKED {err}" for err in errors]
         for path, updated in updates.items():
-            atomic_write(path, updated)
+            write_version(cfg, path, updated, action="review", expected=originals[path])
         for it in selected:
             lines.append(f"  applied #{it.number} ({it.op} {it.target})")
 

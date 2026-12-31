@@ -179,7 +179,7 @@ def search_db(
 ) -> tuple[list[tuple[int, tuple[Any, ...]]], list[str], str]:
     match, words = fts_query(query)
     if k < 1:
-        return [], words, "keyword only"
+        return [], words, "ranked keyword" if mode == "ranked" else "keyword only"
     cols = {r[1] for r in db.execute("PRAGMA table_info(chunks)")}
     conditions = ["coalesce(author, '') != 'automated'" if "author" in cols else "1"]
     params: list[Any] = []
@@ -232,6 +232,17 @@ def search_db(
                 out.append((cid, row))
                 if len(out) >= target:
                     return
+
+    if mode == "ranked":
+        from ai_memory.retrieval import ranked_ids
+
+        sessions = {"session", "turn"} <= cols
+        if memory_first and (not sources or "memory" in sources):
+            clause = where + " AND source='memory'"
+            collect(ranked_ids(db, query, words, clause, params, k, sessions=sessions), min(k, 2))
+        if len(out) < k:
+            collect(ranked_ids(db, query, words, where, params, k, sessions=sessions), k)
+        return out, words, "ranked keyword"
 
     if memory_first and (not sources or "memory" in sources):
         collect(lexical(memory_only=True), min(k, 2))
@@ -406,6 +417,10 @@ def run_recall(
     local: bool = False,
     raw_argv: list[str] | None = None,
 ) -> tuple[int, str]:
+    if mode == "ranked":
+        if ask:
+            return 2, "Choose --ranked for local search or --ask for a generated answer."
+        local = True
     if not local and raw_argv is not None:
         delegated = try_remote_recall(cfg, raw_argv)
         if delegated is not None:
@@ -415,7 +430,8 @@ def run_recall(
     prefix_lines: list[str] = []
     if has_remote and show is None:
         prefix_lines.append("(local index)" if local else "(remote unavailable; local index)")
-        mode = "fast"
+        if mode != "ranked":
+            mode = "fast"
 
     if not cfg.db_path.exists():
         return 1, "no index yet — run `ai-memory index`"

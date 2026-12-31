@@ -73,11 +73,24 @@ def check(command: list[str], home: Path) -> None:
     run("sync", "--no-git", "--no-embed")
     assert target.read_bytes() == published
     assert "memory" in run("index", "--stats")
+    run("--project", "ledger", "setup", "--yes")
+    run("--project", "ledger", "remember", "Reconcile shipment counts")
+    assert "Reconcile shipment" in run("--project", "ledger", "recall", "shipment")
+    assert "Reconcile shipment" in run("--project", "ledger", "recall", "--ranked", "What shipment counts?")
+    assert "no matches" in run("recall", "shipment")
+    run("--project", "ledger", "remember", "Audit regional totals")
+    assert "regional" in run("--project", "ledger", "history")
+    run("--project", "ledger", "undo")
+    assert "no matches" in run("--project", "ledger", "recall", "regional")
+    removal = run("--project", "ledger", "forget", "shipment")
+    version = re.search(r"--confirm ([0-9a-f]+)", removal)[1]
+    run("--project", "ledger", "forget", "shipment", "--confirm", version)
+    assert "no matches" in run("--project", "ledger", "recall", "shipment")
     run("schedule", "launchd", "--out-dir", str(home))
     job = plistlib.loads((home / "com.ai-memory.sync.plist").read_bytes())
     subprocess.run([*job["ProgramArguments"][:-2], "status"], cwd=home, env=env, check=True,
                    stdout=subprocess.DEVNULL, timeout=30)
-    print("Passed setup, persistence, retrieval, review, publishing, sync and scheduled entry point.")
+    print("Passed setup, retrieval, review, publication, project isolation, history, forget, sync and scheduling.")
 
 
 if __name__ == "__main__":

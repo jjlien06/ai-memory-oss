@@ -17,7 +17,7 @@ def diagnose(cfg: StoreConfig, command: str) -> tuple[int, list[str]]:
         db.execute("CREATE VIRTUAL TABLE probe USING fts5(text, tokenize='porter unicode61')")
     lines = [f"OK    Python {platform.python_version()} · SQLite {sqlite3.sqlite_version} · FTS5"]
     if not cfg.core_path.is_file():
-        return 1, lines + [f"SETUP Missing {cfg.core_path}. Run `{command} init`."]
+        return 1, lines + [f"SETUP Missing {cfg.core_path}. Run `{command} setup`."]
     if not os.access(cfg.root, os.W_OK):
         return 1, lines + [f"ERROR Store is read-only at {cfg.root}. Check its permissions."]
     lines.append(f"OK    Store at {cfg.root}")

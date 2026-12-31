@@ -40,12 +40,14 @@ def _parse_int_set(raw: str | None) -> set[int]:
 
 
 def build_parser() -> argparse.ArgumentParser:
+    from ai_memory.projects import add_project_commands
+
     parser = argparse.ArgumentParser(
         prog="ai-memory",
         description="Share instructions across coding assistants and search your local history.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""Start here
-  ai-memory init --user "Alex"       Create your private store
+  ai-memory setup                    Choose assistants and indexing preferences
   ai-memory remember "Use UTC"       Save a searchable project note
   ai-memory recall "UTC"             Find a note and its source
   ai-memory index                    Index notes and assistant history
@@ -61,6 +63,13 @@ Run ai-memory COMMAND --help for options.""",
         help="store path (default $AI_MEMORY_HOME or ~/AI-Memory)",
     )
     sub = parser.add_subparsers(dest="command", required=True, title="commands", metavar="COMMAND")
+    add_project_commands(parser, sub)
+
+    setup = sub.add_parser("setup", help="set up local search and connect your assistants")
+    setup.add_argument("--user", help="name for a new store")
+    setup.add_argument("--store-only", action="store_true", help="disable automatic chat and tool note scans")
+    setup.add_argument("--yes", action="store_true", help="skip prompts and index only the store")
+    setup.add_argument("--publish", action="store_true", help="publish to configured targets during unattended setup")
 
     p_init = sub.add_parser("init", help="initialize a new memory store")
     p_init.add_argument("--user", default="the user", help="name used in core.md and distillation prompts")
@@ -71,6 +80,17 @@ Run ai-memory COMMAND --help for options.""",
     p_note = sub.add_parser("remember", help="save a searchable note without scanning assistant history")
     p_note.add_argument("text", help="one line in your own words")
     p_note.add_argument("--core", action="store_true", help="add a shared instruction to core.md instead of topics/notes.md")
+
+    history = sub.add_parser("history", help="inspect saved versions of memory files")
+    history.add_argument("--target", help="core.md or topics/<name>.md")
+    history.add_argument("--limit", type=_positive_int, default=20)
+    for name in ("undo", "restore"):
+        restore = sub.add_parser(name, help="undo the latest edit" if name == "undo" else "restore the version before a specific edit")
+        restore.add_argument("id", nargs="?" if name == "undo" else None, help="revision ID from history")
+        restore.add_argument("--target", help="restrict to a memory file")
+    forget = sub.add_parser("forget", help="preview or confirm removal of a phrase from this store")
+    forget.add_argument("phrase", help="literal phrase, matched without regard to case")
+    forget.add_argument("--confirm", metavar="VERSION", help="apply the changes shown in this preview")
 
     sub.add_parser("doctor", help="check SQLite, store settings and publishing without changing your notes")
     sub.add_parser("status", help="show git, publish, index, proposal, and sync status")
@@ -95,6 +115,7 @@ Run ai-memory COMMAND --help for options.""",
     p_rec.add_argument("--since", type=_date, help="only hits on/after YYYY-MM-DD")
     speed = p_rec.add_mutually_exclusive_group()
     speed.add_argument("--fast", action="store_true", help="skip QMD (use FTS5 + optional vectors)")
+    speed.add_argument("--ranked", action="store_true", help="rank local keyword matches for natural language questions")
     speed.add_argument("--deep", action="store_true", help="enable QMD reranking when installed")
     p_rec.add_argument("--memory-first", action="store_true", help="reserve up to 2 slots for memory docs")
     p_rec.add_argument("--ask", action="store_true", help="answer with a local OpenAI-compatible LLM citing hits")
@@ -147,6 +168,7 @@ Run ai-memory COMMAND --help for options.""",
 
     for command in sub.choices.values():
         command.add_argument("--dir", dest="store_dir", default=argparse.SUPPRESS, help="memory store directory")
+        command.add_argument("--project", default=argparse.SUPPRESS, metavar="NAME", help="use a separate project store")
 
     return parser
 
@@ -154,8 +176,14 @@ Run ai-memory COMMAND --help for options.""",
 def _command(store_dir: str | None, *, absolute: bool = False) -> str:
     """Use absolute paths in assistant files, short copyable commands in the terminal."""
     launcher = Path(sys.argv[0])
-    if launcher.suffix == ".pyz":
+    if absolute and Path(__file__).resolve().parents[1].is_file():
+        command = [sys.executable, str(Path(__file__).resolve().parents[1])]
+    elif launcher.suffix == ".pyz":
         command = [sys.executable, str(launcher.resolve())] if absolute else ["python3", sys.argv[0]]
+    elif launcher.name == "ai-memory" and Path(__file__).resolve().parents[1].is_file():
+        from shutil import which
+        on_path = which("ai-memory")
+        command = ["ai-memory" if on_path and launcher.samefile(on_path) else str(launcher.resolve())]
     elif launcher.name == "ai-memory" and launcher.parent.joinpath("ai_memory").is_dir():
         if absolute:
             command = [sys.executable, str(launcher.resolve())]
@@ -216,17 +244,30 @@ def _run(args: argparse.Namespace, home: Path | None) -> int:
     from ai_memory.config import init_store, load_config, resolve_root
 
     cmd = _command(args.store_dir)
-    if args.command == "init":
-        from ai_memory.publish import discover_targets
+    if args.command in ("project", "projects") or args.project is not None:
+        from ai_memory.projects import prepare_project
 
+        result = prepare_project(args, home=home, command=_command(None, absolute=True), display_command=cmd)
+        if result is not None:
+            return result
+        cmd += " --project " + shlex.quote(args.project)
+    if args.command in ("init", "setup"):
         root = resolve_root(args.store_dir, home=home)
         # An assistant may start in another directory without the shell's AI_MEMORY_HOME.
         store_arg = None if root == ((home or Path.home()) / "AI-Memory").resolve() else str(root)
+        launcher = _command(store_arg, absolute=True)
+        if args.command == "setup":
+            from ai_memory.setup import run_setup
+
+            return run_setup(root, home=home, user=args.user, store_only=args.store_only,
+                             yes=args.yes, publish=args.publish, command=launcher, display_command=cmd)
+        from ai_memory.publish import discover_targets
+
         existing = (root / "core.md").is_file()
         cfg = init_store(
             root, user_name=args.user, host_name=args.host,
             git_init=args.git, store_only=args.store_only, home=home,
-            command=_command(store_arg, absolute=True),
+            command=launcher,
         )
         print(f"{'Using existing store' if existing else 'Created store'} at {cfg.root}")
         print(f"  Shared instructions   {cfg.core_path}")
@@ -254,7 +295,26 @@ def _run(args: argparse.Namespace, home: Path | None) -> int:
         print("\n".join(lines))
         return rc
     if not (cfg.core_path.is_file() or cfg.config_path.is_file() or cfg.db_path.is_file()):
-        raise ValueError(f"No store at {cfg.root}. Run `{cmd} init` first.")
+        raise ValueError(f"No store at {cfg.root}. Run `{cmd} setup` first.")
+
+    if args.command == "history":
+        from ai_memory.history import format_history
+
+        print(format_history(cfg, target=args.target, limit=args.limit))
+        return 0
+
+    if args.command in ("undo", "restore"):
+        from ai_memory.history import restore
+
+        print(restore(cfg, args.id, target=args.target))
+        return 0
+
+    if args.command == "forget":
+        from ai_memory.forget import run_forget
+
+        rc, lines = run_forget(cfg, args.phrase, confirm=args.confirm)
+        print("\n".join(lines))
+        return rc
 
     if args.command == "remember":
         from ai_memory.notes import remember
@@ -297,7 +357,7 @@ def _run(args: argparse.Namespace, home: Path | None) -> int:
     if args.command == "recall":
         from ai_memory.recall import run_recall
 
-        mode = "deep" if args.deep else ("fast" if args.fast else "qmd")
+        mode = "ranked" if args.ranked else "deep" if args.deep else "fast" if args.fast else "qmd"
         sources = [s.strip() for s in args.source.split(",") if s.strip()] if args.source else None
         if not args.query and not args.show:
             raise ValueError('Enter a query, for example `' + cmd + ' recall "UTC"`, or use --show with a citation.')
@@ -313,13 +373,13 @@ def _run(args: argparse.Namespace, home: Path | None) -> int:
             memory_first=args.memory_first,
             ask=args.ask,
             show=args.show,
-            local=args.local,
+            local=args.local or args.ranked,
             raw_argv=_recall_args(args),
         )
         if not args.show:
             body, sep, example = output.rpartition("\nai-memory recall --show ")
             if sep:
-                local = " --local" if args.local else ""
+                local = " --local" if args.local or args.ranked else ""
                 output = f"{body}\n{cmd} recall{local} --show {example}"
         print(output)
         return rc

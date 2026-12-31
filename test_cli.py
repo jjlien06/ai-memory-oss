@@ -42,7 +42,7 @@ class CommandTests(unittest.TestCase):
     def test_empty_home_help_and_diagnostics_do_not_collect_data(self):
         self.assertIn("remember", self.cli())
         self.assertIn("FTS5", self.cli("doctor", expected=1))
-        self.assertIn("init", self.cli("index", expected=1))
+        self.assertIn("ai-memory setup", self.cli("index", expected=1))
         self.assertFalse(self.root.exists())
 
     def test_dir_before_and_after_command_precedes_environment_and_round_trips(self):

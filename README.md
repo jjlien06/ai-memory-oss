@@ -1,6 +1,6 @@
 # AI Memory
 
-Keep one set of instructions for your coding assistants. Save a decision in plain Markdown, search for it from another tool, and open the exact passage behind a result.
+Keep one set of instructions for your coding assistants. Save decisions in Markdown, search past conversations locally and open the exact passage behind a result.
 
 [Download ZIP](https://github.com/jjlien06/ai-memory-oss/archive/refs/heads/main.zip) · [Setup and integrations](docs/guide.md) · [Benchmarks](docs/performance.md) · [MIT license](LICENSE)
 
@@ -8,25 +8,55 @@ Keep one set of instructions for your coding assistants. Save a decision in plai
 
 ## Get started
 
-With [pipx](https://pipx.pypa.io/) installed, run this once to put `ai-memory` on your PATH.
+Install the current version from GitHub with one command.
 
 ```sh
-pipx install https://github.com/jjlien06/ai-memory-oss/archive/refs/heads/main.zip
+curl -fsSL https://raw.githubusercontent.com/jjlien06/ai-memory-oss/main/install.sh | sh
 ```
 
-**Without an install**, unpack the [source ZIP](https://github.com/jjlien06/ai-memory-oss/archive/refs/heads/main.zip), open a terminal in that folder and use `python3 ai-memory` in place of `ai-memory`. If you have the portable ZIP, open `START-HERE.txt` and use `python3 ai-memory.pyz`. Keep the folder in place so assistants can run the commands saved during setup.
+The [installer](install.sh) writes one executable to `~/.local/bin` without changing your shell or assistant files. If the folder is missing from your PATH, run `export PATH="$HOME/.local/bin:$PATH"` in this terminal.
+
+```sh
+ai-memory setup
+ai-memory doctor
+```
+
+Guided setup starts a new store in `~/AI-Memory`. You can opt into chat search, select detected assistants and preview changes before publishing. Press Enter at every prompt to keep your first run limited to local notes.
+
+**Prefer a ZIP?** Unpack the [source ZIP](https://github.com/jjlien06/ai-memory-oss/archive/refs/heads/main.zip) and run `sh install.sh` in that folder to install offline. To run without installation, use `python3 ai-memory` in place of `ai-memory`. The [portable build](CONTRIBUTING.md#build-the-portable-app) uses `python3 ai-memory.pyz`. Keep the executable in place so assistants can run the commands saved during setup.
 
 ### Save your first decision
 
 ```sh
-ai-memory init --user "Alex"
 ai-memory remember "Store invoice timestamps in UTC."
 ai-memory recall "invoice timestamps"
 ```
 
 The note is now in `~/AI-Memory/topics/notes.md`. Recall shows the matching passage, its file, a dated citation and a ready-to-run command to open the full text. That citation stops resolving if the indexed passage changes.
 
-These commands leave assistant instructions and chat history alone. To keep future indexing limited to your store and any Markdown paths you specify, start with `ai-memory init --store-only`.
+For a fresh unattended setup without chat import or publication, run `ai-memory setup --yes`.
+
+### Separate your projects
+
+```sh
+ai-memory project init atlas
+ai-memory --project atlas remember "Keep staging exports for seven days."
+ai-memory --project atlas recall --ranked "How long do we keep exports?"
+ai-memory projects
+```
+
+Each project has its own instructions, notes, history and search index. [Connect a workspace](docs/projects.md) to publish only to its selected files.
+
+### Fix or remove a memory
+
+| Goal | Command |
+| --- | --- |
+| See recent edits | `ai-memory history` |
+| Undo the last edit | `ai-memory undo` |
+| Restore the whole file to its state before an edit | `ai-memory restore EDIT_ID` |
+| Preview local removal of a phrase | `ai-memory forget "invoice timestamps"` |
+
+[History](docs/history.md) keeps up to 30 versions per file. [Forget](docs/forget.md) requires a separate confirmation. It removes matching lines, passages and versions from the current store. It cannot be undone. Original chats, published copies, backups and Git history remain separate.
 
 ### Share a rule across assistants
 
@@ -53,7 +83,7 @@ ai-memory recall "deployment" --source claude,codex -k 3
 ai-memory doctor
 ```
 
-By default, `index` scans supported local chat logs and Markdown notes. Run it again after a conversation or manual edit. `remember` and approved edits update keyword search immediately. [Choose what gets read or published](docs/guide.md#choose-what-gets-read-or-published).
+Run `ai-memory setup` and opt into chat search first. The lower-level `init` command enables chat scans by default unless you pass `--store-only`. Run `index` after a conversation or manual edit. `remember` and approved edits update keyword search immediately. [Choose what gets read or published](docs/guide.md#choose-what-gets-read-or-published).
 
 | Assistant | Published instructions | Searchable local data |
 | --- | --- | --- |
@@ -73,7 +103,7 @@ By default, `index` scans supported local chat logs and Markdown notes. Run it a
 ## More
 
 - [Configure search, optional models, proposals, sync and recovery](docs/guide.md)
-- [Run the benchmark and compare timings](docs/performance.md)
+- [Measure local search performance](docs/performance.md)
 - [Test the CLI and build a portable download](CONTRIBUTING.md)
 
 Run `ai-memory` to see every command, or `ai-memory COMMAND --help` for its options.
