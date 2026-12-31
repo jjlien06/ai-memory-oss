@@ -1,0 +1,139 @@
+# Setup and integrations
+
+[Quickstart](https://github.com/jjlien06/ai-memory-oss#readme) · [Performance](https://github.com/jjlien06/ai-memory-oss/blob/main/docs/performance.md)
+
+## Choose what gets read or published
+
+The default store is `~/AI-Memory`. Use `--dir` before or after the command to override `AI_MEMORY_HOME`. A separate store changes where data lives. It still uses your home directory for assistant discovery.
+
+```sh
+export AI_MEMORY_HOME="$HOME/Work Notes"
+ai-memory init --store-only
+ai-memory doctor
+```
+
+Use `--store-only` when creating a store to skip automatic chat and tool-note collection in `index` and `harvest`. To change an existing store, edit its `config.json`. Repeating `init` preserves existing files. The settings below are an excerpt to merge into that file.
+
+```json
+{
+  "store_only": true,
+  "extra_markdown_globs": ["~/work/decisions/**/*.md"],
+  "auto_detect_targets": false,
+  "targets": [
+    {"name": "Project rules", "path": "~/work/service/AGENTS.md", "position": "top"}
+  ]
+}
+```
+
+- `store_only` still includes `core.md`, `topics/*.md` and your explicit Markdown globs. It doesn't disable publishing, SSH, model calls you request, or access to old indexed data. Use a new store to start with a clean index.
+- `auto_detect_targets` defaults to true. Built-in targets are discovered when their parent directories exist. Set it to false to restrict publication to the explicit list. Use an empty list to disable publication.
+- A relative path starts at the store. A leading `~/` starts at your home. Custom target directories must exist. Placement can be `top` or `bottom` on first insertion. An existing block keeps its position.
+- A project instruction file may be tracked in a shared repository. Review the preview and your Git diff before committing it.
+- If two stores publish to the same file, the later publish replaces the earlier block. Give separate projects distinct targets.
+
+Run `ai-memory doctor` after changing settings. It probes FTS5 and checks your store and publish destinations locally. It does not verify model servers or SSH connections.
+
+The starter instructions use the executable and custom store paths available during setup. If you move a portable app or sync between machines with different paths, edit the commands in `core.md` and regenerate any schedules. For a consistent command across computers, install the CLI on each machine with pipx.
+
+## Search and verify
+
+`ai-memory index` updates a local SQLite FTS5 database. It uses byte offsets for append-only JSONL sessions and file metadata for unchanged Markdown. Search gives priority to passages containing all search terms before filling remaining slots with partial matches. Copied messages with identical text are collapsed.
+
+```sh
+ai-memory index --stats
+ai-memory recall "release checklist" --source memory --since 2026-01-01
+ai-memory recall "migration" --memory-first -k 4
+```
+
+Copy the entire `recall --show` command printed with a result. Quotes around the reference matter because shells may treat `#` as a comment. The fingerprint checks that the indexed passage still matches. It cannot establish whether the original statement is true. Re-index after changing files in your editor.
+
+For a single instruction backed by a passage you found, use a direct edit. Replace the example reference with the one printed by your own search.
+
+```sh
+ai-memory review --target core.md --op ADD \
+  --new "Store invoice timestamps in UTC." --cite "#ID@FINGERPRINT"
+```
+
+The first run validates the edit. Repeat with `--approve true` to write it. Use `--op CHANGE --old "exact existing line"` for replacements and `--op REMOVE --old "exact existing line"` for deletions. Run `publish --dry-run` before sharing changes.
+
+## Optional models
+
+New stores default to `"index_mode": "keyword"`. Existing stores with `"index_mode": "auto"` keep that setting. If a legacy `.index/mode` file exists, it takes priority. Models receive text from your store, so use endpoints you trust. Check `OLLAMA_HOST`, `AI_MEMORY_LLM`, `AI_MEMORY_LLM_MODEL` and `AI_MEMORY_EMBED_MODEL` for environment overrides.
+
+**Vector search.** Start an Ollama server with an embedding model available. Merge the following settings into `config.json`.
+
+```json
+{
+  "index_mode": "auto",
+  "ollama_host": "http://127.0.0.1:11434",
+  "embed_model": "qwen3-embedding:0.6b"
+}
+```
+
+Run `ai-memory index --embed-seconds 60` to process batches and repeat to continue. The budget is checked between requests. Keyword search works if the embedding server is offline. `--no-embed` skips embedding work during a scan. NumPy is optional via the package's `vectors` extra. To use QMD in auto mode, install it separately and set `enable_qmd` to true. It receives a local Markdown export under `.index/qmd-docs/`. Use `recall --fast` to skip QMD or `--deep` to request reranking.
+
+**Answers and proposals.** For a local OpenAI-compatible chat service, configure the base URL and the name of a loaded model that supports structured output.
+
+```json
+{
+  "llm_url": "http://127.0.0.1:11434",
+  "llm_model": "qwen3:8b"
+}
+```
+
+`ai-memory recall --ask "How did we handle timestamps?"` asks the model to cite retrieved excerpts. If citations are invalid, the CLI falls back to search results. Supply credentials, if needed, through the environment variable named in `llm_api_key_env`. Keep the value out of the config file.
+
+```sh
+ai-memory index
+ai-memory distill extract
+ai-memory distill propose
+ai-memory review
+```
+
+Extraction turns eligible human messages into candidates in `inbox/`. Proposals appear in `proposals/`. Review the cited excerpts before selecting item numbers. For example, `ai-memory review --approve 1,3 --mark-done` accepts items 1 and 3 and closes the entire proposal file, leaving any other suggestions unapplied. Omit `--mark-done` to keep the file pending. `distill review` looks for stale rules. `distill patterns` proposes recurring observations.
+
+## Sync and schedules
+
+**Read this before running sync.** `ai-memory sync` can collect notes, exchange data with Git, publish instructions, update the index and send transcript chunks over SSH in a single run. It is a write operation. Check `publish --dry-run` first. For a baseline of existing assistant notes without creating an inbox batch, run `ai-memory harvest --baseline` before the first sync.
+
+- Git is optional. `init --git` creates a local repository. Use a **private** origin only. When an origin exists, sync may commit generated inbox and proposal files, pull with rebase and push. Commit your own changes separately. The configured branch defaults to `main`. `sync --no-git` skips Git exchange.
+- SSH is a separate option. Configure it only on machines that should send conversation text to a trusted host with AI Memory installed and initialized. Check your SSH connection and host key first. A configured host also receives recall queries by default. Use `recall --local` to keep a query local. `--no-git` does not disable SSH.
+- Nightly runs sync, extracts facts, proposes edits and syncs again. Weekly runs sync, reviews current notes, considers patterns and syncs again. Both require a chat model.
+
+Example SSH settings for a sending machine, using a remote executable on PATH.
+
+```json
+{
+  "remote": {
+    "host": "you@workstation",
+    "ssh_key": "~/.ssh/id_ed25519",
+    "remote_dir": "~/AI-Memory",
+    "remote_bin": "ai-memory"
+  }
+}
+```
+
+Preview the count with `ai-memory ship --dry-run`. Running `ai-memory ship` sends eligible user and assistant conversation chunks. Treat the receiving machine's index as private too.
+
+Generate scheduler files only after the manual workflow works. These commands do not register a background job. Keep the executable at the same path and load the generated files using your operating system's scheduler.
+
+```sh
+ai-memory schedule launchd --out-dir ./launch-agents
+ai-memory schedule systemd --out-dir ./user-timers
+ai-memory schedule cron
+```
+
+Add `--with-distill` for nightly and weekly jobs. Use `ai-memory status` to see the last sync stage results.
+
+## Troubleshooting and removal
+
+| Symptom | Next step |
+| --- | --- |
+| No assistant targets | Search still works. Add a target under `targets` or start the assistant once to create its directory. |
+| No results | Run `index --stats`, check `store_only`, then run `index`. Try a distinctive word from the passage. |
+| A Markdown file looks stale | Run `index --rebuild memory` to force a reread. Transcript indexing assumes append-only logs. Removing a transcript does not purge the index. |
+| A publish is blocked | Read the named file. Fix partial or duplicate AI-MEMORY markers, then preview again. File replacements are atomic individually. Review each destination after an interrupted publish. |
+| Missing FTS5 | Use a Python 3.10+ distribution with SQLite FTS5 support and rerun `doctor`. |
+| Unexpected model calls | Check `index_mode`, `.index/mode` and model environment overrides. Explicit `--ask` and distillation commands use the configured chat service. |
+
+To remove AI Memory, unregister any scheduled jobs, then remove the marked block in each assistant file. Compare the original in `.backups/` before restoring anything so that later local edits survive. Uninstall with `pipx uninstall ai-memory-local` or remove the portable file. Your Markdown, backups, index and any remote copies remain separate from the executable.

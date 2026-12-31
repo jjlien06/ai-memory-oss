@@ -3,15 +3,15 @@
 from __future__ import annotations
 
 import glob
-import hashlib
 import json
+import math
 import os
 import re
 import shutil
 import sqlite3
+import stat
 import struct
 import subprocess
-import sys
 import time
 from contextlib import closing
 from datetime import datetime, timezone
@@ -24,6 +24,7 @@ from ai_memory.llm import embed_texts
 MAX_PIECE = 1200
 MAX_PIECES = 4
 MIN_CHARS = 40
+SENTENCE_BREAK = re.compile(r"(?<=[.!?。])\s")
 
 STRIP_PATTERNS = [
     re.compile(p, re.S)
@@ -53,20 +54,30 @@ def clean_text(text: str | None) -> str:
     return re.sub(r"\n{3,}", "\n\n", text).strip()
 
 
-def split_pieces(text: str) -> list[str]:
-    """Split text into <= MAX_PIECE char chunks on paragraph/sentence boundaries."""
-    out: list[str] = []
-    cur = ""
-    for para in re.split(r"(?<=\n\n)|(?<=[.!?。])\s+", text):
-        if len(cur) + len(para) > MAX_PIECE and cur:
-            out.append(cur.strip())
-            cur = ""
-            if len(out) >= MAX_PIECES:
-                break
-        cur += para if len(para) <= MAX_PIECE else para[:MAX_PIECE]
-    if cur.strip() and len(out) < MAX_PIECES:
-        out.append(cur.strip())
-    return [p for p in out if len(p) >= MIN_CHARS]
+def split_pieces(text: str, *, limit: int | None = MAX_PIECES) -> list[str]:
+    """Keep sentence spacing intact. Chats are bounded, Markdown can span any number of pieces."""
+    pieces: list[str] = []
+    start = 0
+    while start < len(text) and (limit is None or len(pieces) < limit):
+        end = start + MAX_PIECE
+        if end < len(text):
+            # Favor complete paragraphs and sentences without producing tiny pieces.
+            low = start + MAX_PIECE // 2
+            boundary = text.rfind("\n\n", low, end + 1)
+            if boundary == -1:
+                for match in SENTENCE_BREAK.finditer(text, low, end + 1):
+                    boundary = match.start()
+            if boundary == -1:
+                boundary = max(text.rfind(c, start + 1, end + 1) for c in " \n\t")
+            if boundary != -1:
+                end = boundary
+        piece = text[start:end].strip()
+        if piece:
+            pieces.append(piece)
+        start = end
+        while start < len(text) and text[start].isspace():
+            start += 1
+    return pieces
 
 
 def format_iso(ts: object) -> str:
@@ -118,8 +129,10 @@ def open_db(cfg: StoreConfig) -> sqlite3.Connection:
             if name not in cols:
                 db.execute(f"ALTER TABLE chunks ADD COLUMN {name} {decl}")
         db.execute("CREATE INDEX IF NOT EXISTS conversation ON chunks(source,session,turn)")
+        db.execute("CREATE INDEX IF NOT EXISTS memory_origin ON chunks(origin) WHERE source='memory'")
         highest = db.execute("SELECT coalesce(max(id), 0) FROM chunks").fetchone()[0]
-        cur_set(db, "chunk_id", max(highest, int(cur_get(db, "chunk_id", 0) or 0)))
+        if highest > int(cur_get(db, "chunk_id") or -1):
+            cur_set(db, "chunk_id", highest)
     return db
 
 
@@ -202,25 +215,14 @@ def add_message(
         else:
             author = "unknown"
     cleaned = clean_text(text)
-    parts = [cleaned] if author == "human" and 0 < len(cleaned) < MIN_CHARS else split_pieces(cleaned)
+    if source != "memory" and author != "human" and len(cleaned) < MIN_CHARS:
+        return 0
+    parts = split_pieces(cleaned, limit=None if source == "memory" else MAX_PIECES)
     added = 0
     for idx, piece in enumerate(parts):
         piece_ref = ref if idx == 0 else f"{ref}~{idx}"
         added += store_chunk(db, piece_ref, source, origin, ts, title, piece, session, turn, author)
     return added
-
-
-def drop_memory_file(db: sqlite3.Connection, cfg: StoreConfig, path: Path) -> None:
-    origin = cfg.tilde(path)
-    rows = db.execute(
-        "SELECT id, text, title FROM chunks WHERE source='memory' AND origin=?",
-        (origin,),
-    ).fetchall()
-    for cid, text, title in rows:
-        db.execute("INSERT INTO fts(fts, rowid, text, title) VALUES('delete', ?, ?, ?)", (cid, text, title))
-        db.execute("DELETE FROM emb WHERE id=?", (cid,))
-        db.execute("INSERT OR IGNORE INTO qmd_dirty VALUES(?)", (cid,))
-    db.execute("DELETE FROM chunks WHERE source='memory' AND origin=?", (origin,))
 
 
 def _jsonl_new_lines(db: sqlite3.Connection, path: str) -> Iterator[tuple[int, dict]]:
@@ -436,54 +438,113 @@ def src_dsh(db: sqlite3.Connection, cfg: StoreConfig) -> int:
 
 
 def markdown_globs(cfg: StoreConfig) -> list[str]:
-    globs = [
-        str(cfg.core_path),
-        str(cfg.topics_dir / "*.md"),
-        str(cfg.home / ".claude" / "projects" / "*" / "memory" / "*.md"),
-        str(cfg.home / ".codex" / "memories" / "MEMORY.md"),
-        str(cfg.home / ".codex" / "memories" / "memory_summary.md"),
-        str(cfg.home / ".hermes" / "memories" / "*.md"),
-        str(cfg.home / ".hermes" / "profiles" / "*" / "memories" / "*.md"),
-        str(cfg.home / ".dsh" / "soul-md" / "memory" / "*" / "topics" / "*.md"),
-        str(cfg.home / ".gemini" / "antigravity" / "brain" / "**" / "*.md"),
-    ]
+    globs = [glob.escape(str(cfg.core_path)), os.path.join(glob.escape(str(cfg.topics_dir)), "*.md")]
+    if not cfg.data.get("store_only"):
+        globs.extend([
+            str(cfg.home / ".claude" / "projects" / "*" / "memory" / "*.md"),
+            str(cfg.home / ".codex" / "memories" / "MEMORY.md"),
+            str(cfg.home / ".codex" / "memories" / "memory_summary.md"),
+            str(cfg.home / ".hermes" / "memories" / "*.md"),
+            str(cfg.home / ".hermes" / "profiles" / "*" / "memories" / "*.md"),
+            str(cfg.home / ".dsh" / "soul-md" / "memory" / "*" / "topics" / "*.md"),
+            str(cfg.home / ".gemini" / "antigravity" / "brain" / "**" / "*.md"),
+        ])
     for extra in cfg.data.get("extra_markdown_globs") or []:
         if isinstance(extra, str) and extra.strip():
             globs.append(str(cfg.expand_path(extra.strip())))
     return globs
 
 
+def _markdown_pieces(key: str, text: str) -> dict[str, str]:
+    pieces = {}
+    for idx, section in enumerate(re.split(r"\n(?=#{1,3} )|\n§\n", text)):
+        ref = f"{key}#{idx}"
+        for part, piece in enumerate(split_pieces(clean_text(section), limit=None)):
+            pieces[ref if part == 0 else f"{ref}~{part}"] = piece
+    return pieces
+
+
+def _replace_markdown(db: sqlite3.Connection, origin: str, ts: str, pieces: dict[str, str]) -> int:
+    # Keep IDs, timestamps, and embeddings for unchanged pieces, including on a parser upgrade.
+    rows = db.execute(
+        "SELECT id, ref, text, title FROM chunks WHERE source='memory' AND origin=?",
+        (origin,),
+    ).fetchall()
+    for cid, ref, text, title in rows:
+        if pieces.get(ref) == text:
+            del pieces[ref]
+            continue
+        db.execute("INSERT INTO fts(fts, rowid, text, title) VALUES('delete', ?, ?, ?)", (cid, text, title))
+        db.execute("DELETE FROM emb WHERE id=?", (cid,))
+        db.execute("INSERT OR IGNORE INTO qmd_dirty VALUES(?)", (cid,))
+        db.execute("DELETE FROM chunks WHERE id=?", (cid,))
+    return sum(
+        store_chunk(db, ref, "memory", origin, ts, "Memory · " + origin, piece)
+        for ref, piece in pieces.items()
+    )
+
+
+def drop_memory_file(db: sqlite3.Connection, cfg: StoreConfig, path: Path) -> None:
+    _replace_markdown(db, cfg.tilde(path), "", {})
+
+
+def index_markdown_file(
+    db: sqlite3.Connection, cfg: StoreConfig, path: Path, *, previous: str | None = None
+) -> int:
+    """Refresh one note in the caller's transaction. Pass a prior signature for incremental scans."""
+    info = path.stat()
+    if not stat.S_ISREG(info.st_mode):
+        return 0
+    key = "md:" + str(path)
+    # A versioned stat signature replaces the original SHA-only cursor. Read old
+    # entries once to recover short notes and previously truncated sections.
+    scope = "store" if cfg.data.get("store_only") else "all"
+    signature = f"{scope}:2:{info.st_dev}:{info.st_ino}:{info.st_size}:{info.st_mtime_ns}:{info.st_ctime_ns}"
+    if previous == signature:
+        return 0
+    text = path.read_text(encoding="utf-8", errors="replace")
+    pieces = _markdown_pieces(key, text)
+    added = _replace_markdown(db, cfg.tilde(path), format_iso(info.st_mtime), pieces)
+    cur_set(db, key, signature)
+    return added
+
+
+def refresh_saved_files(cfg: StoreConfig, paths: Iterable[Path]) -> None:
+    """Update keyword search after a write without touching other sources or invoking a model."""
+    try:
+        with file_lock(cfg.index_dir / "index.lock", blocking=False), closing(open_db(cfg)) as db, db:
+            for path in paths:
+                index_markdown_file(db, cfg, path)
+    except (OSError, sqlite3.Error) as exc:
+        raise ValueError(f"Saved to disk but the index update failed ({exc}). Retry with ai-memory index.") from exc
+
+
 def src_markdown(db: sqlite3.Connection, cfg: StoreConfig) -> int:
     added = 0
+    remaining = dict(db.execute("SELECT key, val FROM cursor WHERE key GLOB 'md:*'"))
     seen: set[str] = set()
     for pattern in markdown_globs(cfg):
         for raw_path in sorted(glob.glob(pattern, recursive=True)):
             p = Path(raw_path)
-            if not p.is_file():
+            key = "md:" + str(p)
+            if key in seen:
                 continue
-            key_path = str(p)
-            seen.add(key_path)
-            data = p.read_bytes()
-            digest = hashlib.sha256(data).hexdigest()
-            if cur_get(db, "md:" + key_path) == digest:
+            seen.add(key)
+            try:
+                added += index_markdown_file(db, cfg, p, previous=remaining.get(key))
+            except FileNotFoundError:
                 continue
-            drop_memory_file(db, cfg, p)
-            text = data.decode("utf-8", errors="replace")
-            origin = cfg.tilde(p)
-            title = "Memory · " + origin
-            ts = format_iso(p.stat().st_mtime)
-            for idx, section in enumerate(re.split(r"\n(?=#{1,3} )|\n§\n", text)):
-                added += add_message(db, f"md:{key_path}#{idx}", "memory", origin, ts, title, section, author="unknown")
-            cur_set(db, "md:" + key_path, digest)
+            remaining.pop(key, None)
 
-    for (key,) in db.execute("SELECT key FROM cursor WHERE key GLOB 'md:*'").fetchall():
-        f = key[3:]
-        if f in seen or not os.path.isdir(os.path.dirname(f)):
-            continue
+    for key, signature in remaining.items():
+        path = Path(key[3:])
+        if cfg.data.get("store_only") and not (signature or "").startswith("store:"):
+            if path != cfg.core_path and path.parent != cfg.topics_dir:
+                continue  # Do not probe assistant paths after switching to store-only indexing.
         try:
-            os.stat(f)
+            path.stat()
         except FileNotFoundError:
-            drop_memory_file(db, cfg, Path(f))
+            drop_memory_file(db, cfg, path)
             db.execute("DELETE FROM cursor WHERE key=?", (key,))
     return added
 
@@ -512,31 +573,49 @@ def export_matrix(db: sqlite3.Connection, cfg: StoreConfig) -> None:
 
 def run_embeddings(db: sqlite3.Connection, cfg: StoreConfig, budget: float | None = None) -> tuple[int, int, str | None]:
     """Embed unembedded chunks via Ollama. Returns (embedded_count, remaining_count, error_or_none)."""
-    if cur_get(db, "emb_model") not in (None, cfg.embed_model):
+    model, dims = cfg.embed_model, str(cfg.embed_dims)
+    if cur_get(db, "emb_model") not in (None, model) or cur_get(db, "emb_dims") not in (None, dims):
         db.execute("DELETE FROM emb")
-    cur_set(db, "emb_model", cfg.embed_model)
+    cur_set(db, "emb_model", model)
+    cur_set(db, "emb_dims", dims)
     db.commit()
 
-    t0 = time.time()
+    t0 = time.monotonic()
     done = 0
     err: str | None = None
-    while budget is None or (time.time() - t0) < budget:
+    # Walk each ID range once, even when filling a large backlog in small batches.
+    upper = int(cur_get(db, "chunk_id")) + 1
+    first = db.execute("SELECT length(v) / 2 FROM emb LIMIT 1").fetchone()
+    width = first[0] if first else None
+    while budget is None or (time.monotonic() - t0) < budget:
         rows = db.execute(
             """SELECT c.id, c.title, c.text FROM chunks c LEFT JOIN emb e ON e.id = c.id
-               WHERE e.id IS NULL AND c.author != 'automated' ORDER BY c.id DESC LIMIT 64"""
+               WHERE c.id < ? AND e.id IS NULL AND c.author != 'automated' ORDER BY c.id DESC LIMIT 64""",
+            (upper,),
         ).fetchall()
         if not rows:
             break
         try:
             vecs = embed_texts(cfg, [f"{title}\n{text[:1500]}" for _, title, text in rows])
+            if not isinstance(vecs, list) or len(vecs) != len(rows):
+                raise ValueError(f"expected one embedding per input ({len(rows)} vectors)")
+            # Some servers choose their own vector width. Require consistency across
+            # the index and validate the full batch before committing any part of it.
+            packed = []
+            for (cid, _, _), vec in zip(rows, vecs):
+                if not isinstance(vec, list) or not vec or (width is not None and len(vec) != width):
+                    raise ValueError("empty or inconsistent embedding dimensions")
+                width = len(vec)
+                norm = math.sqrt(sum(a * a for a in vec))
+                if not math.isfinite(norm) or not norm:
+                    raise ValueError("embedding has a zero or non-finite norm")
+                packed.append((cid, struct.pack(f"<{width}e", *(a / norm for a in vec))))
         except Exception as exc:
             err = str(exc)
             break
-        for (cid, _, _), vec in zip(rows, vecs):
-            norm = sum(a * a for a in vec) ** 0.5 or 1.0
-            packed = struct.pack(f"<{len(vec)}e", *(a / norm for a in vec))
-            db.execute("INSERT OR REPLACE INTO emb VALUES(?, ?)", (cid, packed))
-        db.commit()
+        with db:
+            db.executemany("INSERT INTO emb VALUES(?, ?)", packed)
+        upper = rows[-1][0]
         done += len(rows)
 
     left = db.execute(
@@ -604,7 +683,7 @@ def rebuild_source(db: sqlite3.Connection, cfg: StoreConfig, source: str) -> Non
     for prefix in prefixes[source]:
         db.execute("DELETE FROM cursor WHERE substr(key, 1, ?) = ?", (len(prefix), prefix))
     if source == "memory":
-        db.execute("UPDATE cursor SET val = '' WHERE key GLOB 'md:*'")
+        db.execute("UPDATE cursor SET val = val || ':rebuild' WHERE key GLOB 'md:*'")
 
 
 def import_chunks(db: sqlite3.Connection, lines: Iterable[str], *, require_provenance: bool = False) -> tuple[int, int]:
@@ -674,18 +753,23 @@ def run_index(
                     return 0, lines
 
                 if rebuild:
+                    if cfg.data.get("store_only") and rebuild != "memory":
+                        return 1, ["store_only is enabled. Only --rebuild memory is available."]
                     with db:
                         rebuild_source(db, cfg, rebuild)
 
                 t0 = time.time()
                 failed: list[str] = []
-                for name, fn in (
-                    ("claude", src_claude),
-                    ("codex", src_codex),
-                    ("hermes", src_hermes),
-                    ("dsh", src_dsh),
-                    ("memory", src_markdown),
-                ):
+                sources = []
+                if not cfg.data.get("store_only"):
+                    sources = [
+                        ("claude", src_claude),
+                        ("codex", src_codex),
+                        ("hermes", src_hermes),
+                        ("dsh", src_dsh),
+                    ]
+                sources.append(("memory", src_markdown))
+                for name, fn in sources:
                     try:
                         with db:
                             n = fn(db, cfg)

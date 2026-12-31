@@ -1,0 +1,87 @@
+"""Exercise a packaged CLI in fresh processes outside the checkout."""
+
+from __future__ import annotations
+
+import json
+import os
+import plistlib
+import re
+import shlex
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+
+def check(command: list[str], home: Path) -> None:
+    store = home / "Work & Notes"
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("AI_MEMORY_", "PYTHON", "GIT_"))}
+    env.update(HOME=str(home), AI_MEMORY_HOME=str(store), PYTHONUTF8="1")
+
+    def run(*args: str, expected: int = 0) -> str:
+        result = subprocess.run(
+            [*command, *args], cwd=home, env=env, capture_output=True, text=True, timeout=30,
+        )
+        if result.returncode != expected or "Traceback" in result.stderr:
+            raise RuntimeError(f"{args} exited {result.returncode}\n{result.stdout}\n{result.stderr}")
+        return result.stdout
+
+    local = "Use the existing formatter.\r\n"
+    target = home / ".codex" / "AGENTS.md"
+    target.parent.mkdir()
+    target.write_bytes(local.encode())
+    project = home / ".claude" / "projects" / "local"
+    project.mkdir(parents=True)
+    decision = "Keep deployment manifests in the release directory for reproducible builds."
+    chat = {"type": "user", "uuid": "turn-a", "message": {"content": decision}}
+    (project / "history.jsonl").write_text(json.dumps(chat) + "\n", encoding="utf-8")
+
+    print(run("--version").strip())
+    run("init", "--dir", str(store), "--user", "Alex")
+    run("doctor")
+    run("remember", "Use UTC for invoices")
+    token = re.search(r"#\d+@[a-f0-9]{16}", run("recall", "invoices"))[0]
+    run("remember", "Use monthly partitions")
+    assert "Use UTC for invoices" in run("recall", "--show", token)
+    assert "no matches" in run("recall", "--source", "claude", "manifests")
+    run("index")
+    hits = run("recall", "--source", "claude", "manifests")
+    citation = re.search(r"#\d+@[a-f0-9]{16}", hits)[0]
+    assert decision in run("recall", "--show", citation)
+    edit = ["review", "--target", "core.md", "--op", "ADD", "--new", decision, "--cite", citation]
+    run(*edit)
+    assert decision not in (store / "core.md").read_text(encoding="utf-8")
+    run(*edit, "--approve", "true")
+    assert decision in run("recall", "--source", "memory", "manifests")
+    assert "Codex" in run("publish", "--dry-run")
+    run("publish", "--check", expected=1)
+    assert target.read_bytes() == local.encode()
+    run("publish")
+    run("publish", "--check")
+    published = target.read_bytes()
+    assert published.endswith(local.encode()) and decision.encode() in published
+    assert decision in (home / ".claude" / "CLAUDE.md").read_text(encoding="utf-8")
+    assert "invoices" not in published.decode()
+    lookup = re.search(r'with `([^`]+ recall "search terms")`', published.decode())[1]
+    assistant_env = {key: value for key, value in env.items() if key != "AI_MEMORY_HOME"}
+    answer = subprocess.run(
+        [*shlex.split(lookup)[:-1], "invoices"], cwd=project, env=assistant_env,
+        text=True, capture_output=True, check=True, timeout=30,
+    )
+    assert "Use UTC for invoices" in answer.stdout
+    assert any(p.read_bytes() == local.encode() for p in (store / ".backups").glob("*.orig"))
+    run("sync", "--no-git", "--no-embed")
+    assert target.read_bytes() == published
+    assert "memory" in run("index", "--stats")
+    run("schedule", "launchd", "--out-dir", str(home))
+    job = plistlib.loads((home / "com.ai-memory.sync.plist").read_bytes())
+    subprocess.run([*job["ProgramArguments"][:-2], "status"], cwd=home, env=env, check=True,
+                   stdout=subprocess.DEVNULL, timeout=30)
+    print("Passed setup, persistence, retrieval, review, publishing, sync and scheduled entry point.")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 1 or not __debug__:
+        raise SystemExit("Usage: python3 scripts/check_install.py COMMAND [ARGS...] (without -O)")
+    with tempfile.TemporaryDirectory() as tmp:
+        check(sys.argv[1:], Path(tmp).resolve())

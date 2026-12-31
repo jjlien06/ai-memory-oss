@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import json
 import re
-import urllib.error
-import urllib.request
 from typing import Any
 
 from ai_memory.config import StoreConfig
@@ -37,6 +35,8 @@ def _health_urls(base: str) -> list[str]:
 
 def llm_available(cfg: StoreConfig, timeout: float = 5.0) -> bool:
     """Return True if the configured OpenAI-compatible server responds."""
+    import urllib.request
+
     headers = _headers(cfg)
     for url in _health_urls(cfg.llm_url):
         try:
@@ -75,6 +75,8 @@ def complete(
 
     Returns (parsed_or_text_result, backend_label).
     """
+    import urllib.request
+
     body: dict[str, Any] = {
         "messages": [{"role": "user", "content": prompt}],
         "temperature": temperature,
@@ -109,6 +111,8 @@ def embed_texts(
     timeout: float = 120.0,
 ) -> list[list[float]]:
     """Embed texts via Ollama's /api/embed endpoint."""
+    import urllib.request
+
     inputs = (
         [
             "Instruct: Given a question, retrieve relevant passages from past AI conversations and notes\nQuery: "

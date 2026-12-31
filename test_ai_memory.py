@@ -251,6 +251,7 @@ class IndexRecallAndReviewTests(unittest.TestCase):
                 )
             raise AssertionError(f"unexpected URL: {url}")
 
+        self.cfg.data["index_mode"] = "auto"
         self.cfg.data["embed_dims"] = 4
         with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
             rc, lines = run_index(self.cfg, no_embed=False)
@@ -500,12 +501,12 @@ class HarvestDistillShipSyncTests(unittest.TestCase):
         status_lines = render_status(self.cfg)
         self.assertTrue(any("Store:" in l for l in status_lines))
 
-        # CLI demo subcommand works
+        # Verify the same CLI users get after installing the package.
         buf = io.StringIO()
         with redirect_stdout(buf):
-            rc = cli_main(["demo", "--query", "harbor"], home=self.home)
+            rc = cli_main(["doctor", "--dir", str(self.store)], home=self.home)
         self.assertEqual(rc, 0)
-        self.assertIn("Harbor" if "Harbor" in buf.getvalue() else "harbor", buf.getvalue().lower())
+        self.assertIn("FTS5", buf.getvalue())
 
     def test_distill_review_and_patterns_enforce_evidence_bars(self):
         self.cfg.core_path.write_text(

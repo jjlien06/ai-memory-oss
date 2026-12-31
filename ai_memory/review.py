@@ -10,7 +10,7 @@ from difflib import SequenceMatcher
 from pathlib import Path
 
 from ai_memory.config import SECRET_RE, SENSITIVE_RE, StoreConfig, atomic_write, file_lock
-from ai_memory.indexer import open_ro
+from ai_memory.indexer import open_ro, refresh_saved_files
 from ai_memory.publish import BEGIN_PREFIX, END_MARKER
 from ai_memory.recall import citation
 
@@ -120,13 +120,17 @@ def parse_proposal_file(text: str) -> tuple[str, list[ProposalItem]]:
     return status, items
 
 
-def _check_plain_line(text: str) -> None:
+def check_plain_line(text: str) -> None:
     stripped = text.strip()
     if not stripped or stripped.splitlines() != [stripped]:
         raise ReviewError("expected one plain single-line entry")
     if BEGIN_PREFIX in stripped or END_MARKER in stripped or "<!--" in stripped:
         raise ReviewError("HTML/memory markers are not allowed inside a memory line")
-    if SECRET_RE.search(stripped) or SENSITIVE_RE.search(stripped):
+    if (
+        SECRET_RE.search(stripped)
+        or SENSITIVE_RE.search(stripped)
+        or re.search(r"(?i)\b(?:api[_ -]?key|secret|token)\s*[:=]|BEGIN [^\n]*PRIVATE KEY", stripped)
+    ):
         raise ReviewError("possible credential or sensitive data detected")
 
 
@@ -137,6 +141,8 @@ def _lookup_evidence(db: sqlite3.Connection | None, cite: str) -> str | None:
     if not m:
         row = db.execute("SELECT text FROM chunks WHERE ref = ?", (cite.strip(),)).fetchone()
         return row[0] if row else None
+    if len(m.group(1)) > 19 or int(m.group(1)) > 2**63 - 1:
+        return None
     cid = int(m.group(1))
     row = db.execute("SELECT source, origin, ts, title, text FROM chunks WHERE id = ?", (cid,)).fetchone()
     if not row:
@@ -173,7 +179,7 @@ def validate_and_apply_edit(
         match_idx = matches[0]
 
     if op in ("ADD", "CHANGE"):
-        _check_plain_line(new)
+        check_plain_line(new)
         new_clean = new.strip()
         for i, line in enumerate(lines):
             if i == match_idx:
@@ -189,20 +195,20 @@ def validate_and_apply_edit(
         subject = new.strip() if op in ("ADD", "CHANGE") else old.strip()
         content = {w for w in _terms(subject) if len(w) >= 4}
         if content:
-            if not any(len(content.intersection(_terms(e))) >= min(2, len(content)) for e in ev):
+            if not all(len(content.intersection(_terms(e))) >= min(2, len(content)) for e in ev):
                 raise ReviewError("cited evidence does not share enough content words with edit")
         if op in ("ADD", "CHANGE"):
             nums = set(re.findall(r"\b\d+(?:\.\d+)?\b", new))
             if nums and not any(nums.issubset(re.findall(r"\b\d+(?:\.\d+)?\b", e)) for e in ev):
                 raise ReviewError("cited evidence does not support the numbers in the proposed line")
 
-    if not approved:
+    if approved is not True:
         return current
 
     if op == "CHANGE":
         assert match_idx is not None
         suffix = lines[match_idx][len(old) :]
-        lines[match_idx] = new.strip() + (suffix or eol)
+        lines[match_idx] = new.strip() + suffix
         return "".join(lines)
 
     if op == "REMOVE":
@@ -244,7 +250,9 @@ def apply_direct_edit(
     if not TARGET_RE.match(target):
         return 1, f"invalid target {target!r} (must be core.md or topics/<name>.md)"
     target_path = cfg.root / target
-    current = target_path.read_text(encoding="utf-8") if target_path.exists() else ""
+    if target_path.is_symlink() or not target_path.resolve().is_relative_to(cfg.root):
+        return 1, f"unexpected target path: {target}"
+    current = target_path.read_bytes().decode("utf-8") if target_path.exists() else ""
 
     evidence_texts: list[str] = []
     if cites:
@@ -270,11 +278,15 @@ def apply_direct_edit(
     except ReviewError as exc:
         return 1, f"review blocked: {exc}"
 
-    if not approved:
-        return 0, f"validation passed (dry run; pass --approve to write {target})"
+    if approved is not True:
+        return 0, f"validation passed (dry run, pass --approve true to write {target})"
 
     with file_lock(cfg.state_dir / "writer.lock"):
+        latest = target_path.read_bytes().decode("utf-8") if target_path.exists() else ""
+        if current != latest:
+            return 1, f"{target} changed during review. Check the latest version and retry."
         atomic_write(target_path, updated)
+    refresh_saved_files(cfg, [target_path])
     return 0, f"applied {op} to {target}"
 
 
@@ -290,7 +302,7 @@ def apply_proposal_items(
     status, items = parse_proposal_file(text)
     lines: list[str] = [f"{proposal_path.name} ({status}) · {len(items)} item(s)"]
 
-    if not items:
+    if not items and not (approve_nums or approve_all or mark_done):
         return 0, lines
 
     if not approve_all and not approve_nums and not mark_done:
@@ -304,36 +316,55 @@ def apply_proposal_items(
         lines.append("Run with --approve 1,2 (or --all) to apply selected items, plus --mark-done to close the file.")
         return 0, lines
 
+    if status != "status: pending" or proposal_path.is_symlink():
+        return 1, lines + ["  BLOCKED expected a pending proposal file"]
+    numbers = {it.number for it in items}
+    if not items or len(numbers) != len(items):
+        return 1, lines + ["  BLOCKED missing or duplicate proposal numbers"]
+    missing = (approve_nums or set()) - numbers
+    if missing:
+        return 1, lines + [f"  BLOCKED unknown proposal numbers: {sorted(missing)}"]
     selected = [it for it in items if approve_all or (approve_nums and it.number in approve_nums)]
-    applied: list[int] = []
+    updates: dict[Path, str] = {}
     errors: list[str] = []
 
     with file_lock(cfg.state_dir / "writer.lock"):
+        if proposal_path.read_text(encoding="utf-8") != text:
+            return 1, lines + ["  BLOCKED proposals changed during review. Review the latest version."]
         for it in selected:
-            if not TARGET_RE.match(it.target):
+            target_path = cfg.root / it.target
+            if (
+                not TARGET_RE.fullmatch(it.target)
+                or target_path.is_symlink()
+                or not target_path.resolve().is_relative_to(cfg.root)
+            ):
                 errors.append(f"#{it.number}: invalid target {it.target}")
                 continue
-            target_path = cfg.root / it.target
-            current = target_path.read_text(encoding="utf-8") if target_path.exists() else ""
+            current = updates.get(target_path)
+            if current is None:
+                current = target_path.read_bytes().decode("utf-8") if target_path.exists() else ""
             try:
-                updated = validate_and_apply_edit(
+                updates[target_path] = validate_and_apply_edit(
                     current,
                     op=it.op,
                     old=it.old,
                     new=it.new,
                     evidence_texts=list(it.evidence_lines),
-                    require_evidence=bool(it.evidence_lines),
                     approved=True,
                 )
             except ReviewError as exc:
                 errors.append(f"#{it.number} ({it.target}): {exc}")
                 continue
-            atomic_write(target_path, updated)
-            applied.append(it.number)
+        if errors:
+            return 1, lines + [f"  BLOCKED {err}" for err in errors]
+        for path, updated in updates.items():
+            atomic_write(path, updated)
+        for it in selected:
             lines.append(f"  applied #{it.number} ({it.op} {it.target})")
 
-        if mark_done and not errors:
+        if mark_done:
             raw_lines = text.splitlines(keepends=True)
+            applied = [it.number for it in selected]
             note = f"applied: {','.join('#' + str(n) for n in applied)}" if applied else "no items applied"
             if raw_lines and raw_lines[0].startswith("status:"):
                 raw_lines[0] = f"status: done ({note})\n"
@@ -342,6 +373,6 @@ def apply_proposal_items(
             atomic_write(proposal_path, "".join(raw_lines))
             lines.append(f"  marked {proposal_path.name} done")
 
-    for err in errors:
-        lines.append(f"  BLOCKED {err}")
-    return (1 if errors else 0), lines
+    if updates:
+        refresh_saved_files(cfg, updates)
+    return 0, lines

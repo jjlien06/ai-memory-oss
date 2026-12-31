@@ -6,7 +6,9 @@ import datetime
 import json
 import os
 import platform
+import plistlib
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -287,7 +289,7 @@ def render_status(cfg: StoreConfig) -> list[str]:
     try:
         _, pub_lines = publish_all(cfg, check=True)
         lines.extend(pub_lines)
-    except FileNotFoundError as exc:
+    except (OSError, ValueError) as exc:
         lines.append(f"  {exc}")
 
     lines.append("\nIndex:")
@@ -319,84 +321,73 @@ def render_status(cfg: StoreConfig) -> list[str]:
     return lines
 
 
+def _schedule_launcher() -> list[str]:
+    """Keep the invoking interpreter (including its venv) and avoid relying on cron's cwd or PATH."""
+    root = Path(__file__).parents[1].resolve()
+    if root.is_file():  # A zipapp's __file__ is <archive>/ai_memory/sync.py.
+        return [sys.executable, str(root)]
+    if (root / "ai-memory").is_file():
+        return [sys.executable, str(root / "ai-memory")]
+    return [sys.executable, "-m", "ai_memory"]
+
+
 def generate_schedule(cfg: StoreConfig, kind: str, *, include_distill: bool = False) -> dict[str, str]:
-    """Generate portable launchd, cron, or systemd schedule definitions for the user's actual paths."""
-    py = sys.executable
-    launcher = Path(__file__).resolve().parent.parent / "ai-memory"
-    base_cmd = [py, str(launcher)] if launcher.is_file() else [py, "-m", "ai_memory"]
-    base_str = " ".join(base_cmd)
-    store = str(cfg.root)
+    """Generate scheduler templates only. Installing or starting them is a separate user action."""
+    base = [*_schedule_launcher(), "--dir", str(cfg.root)]
+    if any("\n" in arg or "\r" in arg for arg in base):
+        raise ValueError("scheduler paths must not contain line breaks")
+    jobs = {"sync": [*base, "sync", "--scheduled"]}
+    if include_distill:
+        jobs.update(nightly=[*base, "nightly"], weekly=[*base, "weekly"])
+
     if kind == "cron":
-        rows = [
-            f"0 * * * * {base_str} --dir {store} sync --scheduled >> {store}/.state/sync.log 2>&1",
-        ]
-        if include_distill:
-            rows += [
-                f"0 3 * * * {base_str} --dir {store} nightly >> {store}/.state/nightly.log 2>&1",
-                f"30 4 * * 0 {base_str} --dir {store} weekly >> {store}/.state/weekly.log 2>&1",
-            ]
+        times = {"sync": "0 * * * *", "nightly": "0 3 * * *", "weekly": "30 4 * * 0"}
+        rows = []
+        for name, argv in jobs.items():
+            log = shlex.quote(str(cfg.state_dir / f"{name}.log"))
+            command = f"{shlex.join(argv)} >> {log} 2>&1"
+            # Cron interprets % before the shell sees the quotes.
+            rows.append(f"{times[name]} " + command.replace("%", r"\%"))
         return {"crontab.txt": "\n".join(rows) + "\n"}
 
+    out: dict[str, str] = {}
     if kind == "launchd":
-        def _plist(label: str, subcmd: list[str], trigger: str, log_name: str) -> str:
-            args_xml = "".join(f"<string>{a}</string>" for a in [*base_cmd, "--dir", store, *subcmd])
-            return (
-                '<?xml version="1.0" encoding="UTF-8"?>\n'
-                '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" '
-                '"http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
-                "<plist version=\"1.0\"><dict>\n"
-                f"  <key>Label</key><string>{label}</string>\n"
-                f"  <key>ProgramArguments</key><array>{args_xml}</array>\n"
-                f"  {trigger}\n"
-                f"  <key>StandardOutPath</key><string>{store}/.state/{log_name}</string>\n"
-                f"  <key>StandardErrorPath</key><string>{store}/.state/{log_name}</string>\n"
-                "  <key>LowPriorityIO</key><true/>\n"
-                "</dict></plist>\n"
-            )
-
-        out = {
-            "com.ai-memory.sync.plist": _plist(
-                "com.ai-memory.sync",
-                ["sync", "--scheduled"],
-                "<key>StartInterval</key><integer>3600</integer>\n  <key>RunAtLoad</key><true/>",
-                "sync.log",
-            )
+        triggers = {
+            "sync": {"StartInterval": 3600, "RunAtLoad": True},
+            "nightly": {"StartCalendarInterval": {"Hour": 3, "Minute": 0}},
+            "weekly": {"StartCalendarInterval": {"Weekday": 0, "Hour": 4, "Minute": 30}},
         }
-        if include_distill:
-            out["com.ai-memory.nightly.plist"] = _plist(
-                "com.ai-memory.nightly",
-                ["nightly"],
-                "<key>StartCalendarInterval</key><dict><key>Hour</key><integer>3</integer><key>Minute</key><integer>0</integer></dict>",
-                "nightly.log",
-            )
-            out["com.ai-memory.weekly.plist"] = _plist(
-                "com.ai-memory.weekly",
-                ["weekly"],
-                "<key>StartCalendarInterval</key><dict><key>Weekday</key><integer>0</integer><key>Hour</key><integer>4</integer><key>Minute</key><integer>30</integer></dict>",
-                "weekly.log",
-            )
+        for name, argv in jobs.items():
+            label = f"com.ai-memory.{name}"
+            log = str(cfg.state_dir / f"{name}.log")
+            plist = {
+                "Label": label,
+                "ProgramArguments": argv,
+                **triggers[name],
+                "StandardOutPath": log,
+                "StandardErrorPath": log,
+                "LowPriorityIO": True,
+            }
+            out[f"{label}.plist"] = plistlib.dumps(plist, sort_keys=False).decode("utf-8")
         return out
 
     if kind == "systemd":
-        out = {
-            "ai-memory-sync.service": (
-                "[Unit]\nDescription=AI-Memory hourly sync\n\n"
-                f"[Service]\nType=oneshot\nExecStart={base_str} --dir {store} sync --scheduled\n"
-            ),
-            "ai-memory-sync.timer": (
-                "[Unit]\nDescription=Run AI-Memory sync hourly\n\n"
-                "[Timer]\nOnBootSec=5m\nOnUnitActiveSec=1h\nPersistent=true\n\n"
-                "[Install]\nWantedBy=timers.target\n"
-            ),
+        timers = {
+            "sync": "OnBootSec=5m\nOnUnitActiveSec=1h",
+            "nightly": "OnCalendar=*-*-* 03:00:00",
+            "weekly": "OnCalendar=Sun *-*-* 04:30:00",
         }
-        if include_distill:
-            out["ai-memory-nightly.service"] = (
-                "[Unit]\nDescription=AI-Memory nightly distillation\n\n"
-                f"[Service]\nType=oneshot\nExecStart={base_str} --dir {store} nightly\n"
+        for name, argv in jobs.items():
+            # ExecStart has its own quoting, specifier and environment expansion rules.
+            command = " ".join(json.dumps(arg, ensure_ascii=False) for arg in argv)
+            command = command.replace("%", "%%").replace("$", "$$")
+            out[f"ai-memory-{name}.service"] = (
+                f"[Unit]\nDescription=AI-Memory {name}\n\n"
+                f"[Service]\nType=oneshot\nExecStart={command}\n"
             )
-            out["ai-memory-nightly.timer"] = (
-                "[Unit]\nDescription=Run AI-Memory nightly distillation\n\n"
-                "[Timer]\nOnCalendar=*-*-* 03:00:00\nPersistent=true\n\n"
+            out[f"ai-memory-{name}.timer"] = (
+                f"[Unit]\nDescription=Run AI-Memory {name}\n\n"
+                f"[Timer]\n{timers[name]}\nPersistent=true\n\n"
                 "[Install]\nWantedBy=timers.target\n"
             )
         return out

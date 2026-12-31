@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import heapq
 import json
 import re
 import shlex
@@ -11,8 +12,9 @@ import socket
 import sqlite3
 import struct
 import subprocess
+from collections.abc import Iterable, Iterator
 from contextlib import closing
-from pathlib import Path
+from itertools import islice
 from typing import Any
 
 from ai_memory.config import StoreConfig, redact
@@ -48,9 +50,9 @@ ASK_SCHEMA = {
 
 
 def fts_query(query: str) -> tuple[str, list[str]]:
-    words = [w for w in re.findall(r"[\w][\w.+#-]*", query.lower()) if w not in STOP_WORDS and len(w) > 1]
-    escaped = ['"' + w.replace('"', "") + '"' for w in dict.fromkeys(words)]
-    return " OR ".join(escaped[:32]), list(dict.fromkeys(words))
+    tokens = re.findall(r"\w[\w.+#-]*", query.lower())
+    words = list(dict.fromkeys(w for w in tokens if w not in STOP_WORDS and (len(w) > 1 or w.isdigit())))[:32]
+    return " OR ".join(f'"{w}"' for w in words), words
 
 
 def citation(cid: int, row: tuple[Any, ...]) -> str:
@@ -59,9 +61,11 @@ def citation(cid: int, row: tuple[Any, ...]) -> str:
 
 
 def snippet(text: str, words: list[str], width: int = 300) -> str:
+    # The result header already displays the date of a saved note.
+    text = re.sub(r"\A## \d{4}-\d\d-\d\d \d\d:\d\d\r?\n- ", "", text)
     flat = re.sub(r"\s+", " ", redact(text))
     low = flat.lower()
-    positions = [low.find(w) for w in words if low.find(w) >= 0]
+    positions = [pos for w in words if (pos := low.find(w)) >= 0]
     pos = min(positions) if positions else 0
     start = max(0, pos - width // 3)
     piece = flat[start : start + width]
@@ -73,17 +77,20 @@ def _vector_hits(
     cfg: StoreConfig,
     query: str,
     limit: int,
-    eligible: set[int],
-) -> tuple[list[int], bool]:
-    if cfg.index_mode == "keyword" or not eligible:
-        return [], False
-    emb_count = db.execute("SELECT count(*) FROM emb").fetchone()[0]
-    if not emb_count:
-        return [], False
+    where: str,
+    params: list[Any],
+) -> list[int]:
+    # An index created with --no-embed can still have index_mode=auto.
+    # Check for actual vectors before allocating any per-document state.
+    if not db.execute("SELECT 1 FROM emb LIMIT 1").fetchone():
+        return []
+    selection = f"FROM emb JOIN chunks USING (id) WHERE {where}"
+    if not db.execute(f"SELECT 1 {selection} LIMIT 1", params).fetchone():
+        return []
     try:
         qvec_list = embed_texts(cfg, [query], query=True, timeout=20.0)[0]
     except Exception:
-        return [], False
+        return []
 
     norm = sum(a * a for a in qvec_list) ** 0.5 or 1.0
     qvec = [a / norm for a in qvec_list]
@@ -96,34 +103,38 @@ def _vector_hits(
             import numpy as np
 
             mat = np.load(str(emb_npy), mmap_mode="r")
-            ids = np.load(str(ids_npy))
+            ids = np.load(str(ids_npy), mmap_mode="r")
             if len(mat) == len(ids) and mat.shape[1] == len(qvec):
-                mask = np.isin(ids, np.fromiter(eligible, dtype=np.int64))
-                if mask.any():
+                eligible = np.fromiter((r[0] for r in db.execute(f"SELECT id {selection}", params)), dtype=np.int64)
+                positions = np.flatnonzero(np.isin(ids, eligible))
+                if len(eligible) and len(positions) == len(eligible):
                     v = np.asarray(qvec, dtype=np.float32)
-                    scores = (np.asarray(mat, dtype=np.float32) @ v)[mask]
-                    kept = ids[mask]
-                    k = min(limit, len(scores))
-                    top = np.argpartition(-scores, k - 1)[:k]
-                    ranked = top[np.argsort(-scores[top])]
-                    return [int(kept[i]) for i in ranked], True
+                    # Only score selected rows. Batches bound the intermediate
+                    # float16-to-float32 conversion to 1 MiB at 512 dimensions.
+                    scores = np.empty(len(positions), dtype=np.float32)
+                    for start in range(0, len(positions), 512):
+                        batch = slice(start, start + 512)
+                        rows = mat[batch] if len(positions) == len(ids) else mat[positions[batch]]
+                        scores[batch] = rows @ v
+                    kept = ids[positions]
+                    if len(scores) > limit:
+                        # Keep ties at the cutoff until we can break them by ID.
+                        top = scores >= np.partition(scores, -limit)[-limit]
+                        kept, scores = kept[top], scores[top]
+                    ranked = np.lexsort((kept, -scores))[:limit]
+                    return [int(kept[i]) for i in ranked]
         except Exception:
             pass
 
-    # Pure-Python stdlib fallback directly from SQLite emb table
-    scored: list[tuple[float, int]] = []
-    dims = len(qvec)
-    fmt = f"<{dims}e"
-    for cid, blob in db.execute("SELECT id, v FROM emb"):
-        if cid not in eligible or len(blob) != dims * 2:
-            continue
-        vec = struct.unpack(fmt, blob)
-        dot = sum(a * b for a, b in zip(vec, qvec))
-        scored.append((dot, cid))
-    if not scored:
-        return [], False
-    scored.sort(key=lambda x: (-x[0], x[1]))
-    return [cid for _, cid in scored[:limit]], True
+    # Stream filtered SQLite rows and keep only the best scores in memory.
+    def scored() -> Iterator[tuple[float, int]]:
+        unpacker = struct.Struct(f"<{len(qvec)}e")
+        for cid, blob in db.execute(f"SELECT id, v {selection}", params):
+            if len(blob) == unpacker.size:
+                dot = sum(a * b for a, b in zip(unpacker.unpack(blob), qvec))
+                yield -dot, cid
+
+    return [cid for _, cid in heapq.nsmallest(limit, scored())]
 
 
 def _qmd_hits(cfg: StoreConfig, query: str, n: int, rerank: bool) -> list[int] | None:
@@ -167,6 +178,8 @@ def search_db(
     memory_first: bool = False,
 ) -> tuple[list[tuple[int, tuple[Any, ...]]], list[str], str]:
     match, words = fts_query(query)
+    if k < 1:
+        return [], words, "keyword only"
     cols = {r[1] for r in db.execute("PRAGMA table_info(chunks)")}
     conditions = ["coalesce(author, '') != 'automated'" if "author" in cols else "1"]
     params: list[Any] = []
@@ -178,26 +191,32 @@ def search_db(
         conditions.append("ts >= ?")
         params.append(since)
     where = " AND ".join(conditions)
-    limit = max(80, k * 3)
+    fusion_limit = max(80, k * 3)
+    # Keep enough candidates to get past repeated messages while bounding
+    # the sort buffer and duplicate checks even for very common terms.
+    lexical_limit = max(512, k * 12)
 
-    def lexical(*, memory_only: bool = False) -> list[int]:
+    def lexical(*, memory_only: bool = False) -> Iterator[int]:
         if not match:
-            return []
+            return
         clause = where + (" AND source = 'memory'" if memory_only else "")
         sql = (
             f"SELECT fts.rowid FROM fts JOIN chunks ON chunks.id = fts.rowid "
-            f"WHERE fts MATCH ? AND {clause} ORDER BY bm25(fts, 1.0, 0.3), chunks.id LIMIT ?"
+            f"WHERE fts MATCH ? AND {clause} ORDER BY bm25(fts, 1.0, 0.3), ts DESC, chunks.id LIMIT ?"
         )
-        return [row[0] for row in db.execute(sql, (match, *params, limit))]
+        # Prefer passages covering every term. If these fill the page, avoid
+        # ranking the potentially very large union of individual matches.
+        strict = match.replace(" OR ", " AND ")
+        for expression in dict.fromkeys((strict, match)):
+            for (cid,) in db.execute(sql, (expression, *params, lexical_limit)):
+                yield cid
 
     out: list[tuple[int, tuple[Any, ...]]] = []
     seen_texts: set[str] = set()
     visited: set[int] = set()
 
-    def collect(ids: list[int], target: int) -> None:
+    def collect(ids: Iterable[int], target: int) -> None:
         for cid in ids:
-            if len(out) >= target:
-                break
             if cid in visited:
                 continue
             visited.add(cid)
@@ -211,12 +230,17 @@ def search_db(
             if key not in seen_texts:
                 seen_texts.add(key)
                 out.append((cid, row))
+                if len(out) >= target:
+                    return
 
-    if memory_first:
+    if memory_first and (not sources or "memory" in sources):
         collect(lexical(memory_only=True), min(k, 2))
+        if len(out) >= k:
+            return out, words, "keyword only"
 
     ranked = None
-    if mode != "fast" and len(out) < k:
+    keyword_only = cfg.index_mode == "keyword"
+    if not keyword_only and mode != "fast":
         ranked = _qmd_hits(cfg, query, max(k * 5, 30) if (sources or since) else k + 6, rerank=(mode == "deep"))
 
     if ranked:
@@ -226,15 +250,17 @@ def search_db(
             collect(lexical(), k)
             label += " + keyword fallback"
     else:
-        fused: dict[int, float] = {cid: 1.0 / (60 + rank) for rank, cid in enumerate(lexical())}
-        semantic = False
-        if vectors:
-            eligible = {r[0] for r in db.execute(f"SELECT id FROM chunks WHERE {where}", params)}
-            vec_ids, semantic = _vector_hits(db, cfg, query, limit, eligible)
+        candidates = lexical()
+        vec_ids = _vector_hits(db, cfg, query, fusion_limit, where, params) if vectors and not keyword_only else []
+        if vec_ids:
+            lexical_ids = dict.fromkeys(islice(candidates, fusion_limit))
+            fused = {cid: 1.0 / (60 + rank) for rank, cid in enumerate(lexical_ids)}
             for rank, cid in enumerate(vec_ids):
                 fused[cid] = fused.get(cid, 0.0) + 1.0 / (60 + rank)
-        collect(sorted(fused, key=lambda c: (-fused[c], c)), k)
-        label = "hybrid" if semantic else "keyword only"
+            collect(sorted(fused, key=lambda c: (-fused[c], c)), k)
+        if len(out) < k:
+            collect(candidates, k)
+        label = "hybrid" if vec_ids else "keyword only"
 
     return out, words, label
 
@@ -243,18 +269,21 @@ def format_hits(out: list[tuple[int, tuple[Any, ...]]], words: list[str], label:
     if not out:
         return f"no matches ({label})"
     lines: list[str] = []
-    for n, (cid, (src, origin, ts, title, text)) in enumerate(out, 1):
+    refs = [citation(cid, row) for cid, row in out]
+    for n, (_, (src, origin, ts, title, text)) in enumerate(out, 1):
         where = "" if src == "memory" else f" · {origin or src}"
-        ref = citation(cid, (src, origin, ts, title, text))
-        lines.append(f"[{n}] {ref} {redact(title + where)} · {(ts or '')[:10]}")
+        lines.append(f"[{n}] {refs[n - 1]} {redact(title + where)} · {(ts or '')[:10]}")
         lines.append("    " + snippet(text, words))
-    lines.append(f"({label} search · {len(out)} hits · full text: ai-memory recall --show <id@fingerprint>)")
+    noun = "hit" if len(out) == 1 else "hits"
+    lines.append(f"({label} search · {len(out)} {noun})")
+    lines.append(f'ai-memory recall --show "{refs[0]}"')
     return "\n".join(lines)
 
 
 def show_citation(db: sqlite3.Connection, token: str, *, allow_bare: bool = True) -> tuple[int, str]:
-    m = re.fullmatch(r"#?(\d+)(?:@([0-9a-f]{16}))?", token.strip())
-    if not m:
+    token = token.strip()
+    m = re.fullmatch(r"#?([0-9]{1,19})(?:@([0-9a-f]{16}))?", token)
+    if not m or int(m.group(1)) > 2**63 - 1:
         return 2, "invalid citation format (expected #id@16-hex-fingerprint)"
     if not allow_bare and not m.group(2):
         return 1, "cannot resolve bare remote citation locally; pass --local only for a known local ID"
@@ -324,10 +353,11 @@ def ask_query(
     ):
         return "(--ask: missing or invalid citations; showing evidence)\n" + format_hits(out, words, label)
 
-    refs = " ".join(citation(c, rows[c]) for c in dict.fromkeys(cites))
+    refs = [citation(c, rows[c]) for c in dict.fromkeys(cites)]
     return (
         f"{redact(answer.strip())}\n"
-        f"(answered by {backend} from {len(out)} hits · sources: {refs} · full text: ai-memory recall --show <id@fingerprint>)"
+        f"(answered by {backend} from {len(out)} hits · sources: {' '.join(refs)})\n"
+        f'ai-memory recall --show "{refs[0]}"'
     )
 
 

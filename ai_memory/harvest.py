@@ -60,6 +60,8 @@ def _deliver(cfg: StoreConfig, journal: Path) -> str | None:
 
 
 def run_harvest(cfg: StoreConfig, *, baseline: bool = False) -> tuple[int, str]:
+    if cfg.data.get("store_only"):
+        return 0, "harvest skipped (store_only is enabled)"
     snap_dir = cfg.state_dir / "snapshots"
     snap_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
 
