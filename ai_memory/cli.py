@@ -124,7 +124,11 @@ def main(argv: list[str] | None = None, *, home: Path | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.command == "demo":
-        import demo as offline_demo
+        try:
+            import demo as offline_demo
+        except ModuleNotFoundError:
+            print("demo.py is only available from a source checkout — run `python3 demo.py` in the repo root.", file=sys.stderr)
+            return 1
 
         demo_argv = ["--query", args.query] + (["--approve"] if args.approve else [])
         old_argv = sys.argv

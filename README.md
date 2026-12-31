@@ -138,6 +138,11 @@ Nothing is ever written to `core.md` or `topics/` without explicit approval — 
    ai-memory schedule cron --with-distill
    ```
 
+## Repository layout
+
+- `ai_memory/` & `ai-memory` — the installable local CLI and full sync/distillation system (`test_ai_memory.py` tests it).
+- `demo.py`, `memory.py`, `test_memory.py` — a minimal, zero-write in-memory slice illustrating the core FTS5 recall, citation-check, and marker-rendering invariants on fictional data.
+
 ## Offline in-memory demo
 
 To inspect the core search, citation-verification, and marker-rendering invariants without touching any files on your machine, run the standalone fictional ferry-tracker demo:
