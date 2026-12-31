@@ -11,8 +11,8 @@ Requires only **Python 3.10+** and SQLite FTS5 (no external packages or cloud ac
 Clone and run directly (or install with `pip install -e .`):
 
 ```bash
-git clone https://github.com/jjlien06/ai-memory-demo.git
-cd ai-memory-demo
+git clone https://github.com/jjlien06/ai-memory-oss.git
+cd ai-memory-oss
 
 # 1. Scaffold ~/AI-Memory (or pass --dir /path/to/store, or set AI_MEMORY_HOME)
 ./ai-memory init --user "Your Name" --git
